@@ -3,7 +3,21 @@
 import { LANGUAGES, normalizeLanguage } from './language.js'
 
 const CLAUDE_API_URL = 'https://api.anthropic.com/v1/messages'
-const MODEL = 'claude-sonnet-4-5'
+// claude-sonnet-4-5 stängdes av Anthropic 2026-11-30 (alla anrop gav 404).
+// Efterträdaren i samma klass är claude-sonnet-5-5. Skillnader som koden
+// hanterar, samlat i callClaude()/callClaudeTool() nedan:
+//  - modellen tänker alltid innan den svarar, och tänkandet räknas in i
+//    max_tokens → högre tak och uttalad ansträngningsnivå (effort),
+//  - ett verktyg kan inte längre TVINGAS (tool_choice 'tool' ger 400) → vi
+//    ber om anropet, kontrollerar att det kom och försöker en gång till,
+//  - modellen kan avböja en förfrågan (stop_reason 'refusal') → reservmodell
+//    väljs av Anthropic (fallbacks), annars ett begripligt fel.
+const MODEL = 'claude-sonnet-5-5'
+const FALLBACK_BETA = 'server-side-fallback-2026-07-01'
+
+// Ansträngningsnivå per sorts uppgift. Utläsning ur dokument och frågeskrivning
+// är raka uppgifter; kravmatchning och feedback är bedömningar.
+const EFFORT = { extract: 'low', write: 'low', judge: 'medium' }
 
 // ── Shared helpers ────────────────────────────────────────────────────────
 
@@ -52,6 +66,74 @@ function firstTextBlock(data) {
 }
 
 // ── Competency extraction ─────────────────────────────────────────────────
+
+/**
+ * ETT ställe för alla anrop till Claude: modell, reservmodell, ansträngning,
+ * felhantering och avböjda förfrågningar.
+ *
+ * @param {object} body – messages, system, max_tokens, tools …
+ * @param {{ effort?: 'low'|'medium'|'high' }} [opts]
+ * @returns {Promise<object>} svaret (Messages API)
+ */
+async function callClaude(body, { effort = EFFORT.write } = {}) {
+  const apiKey = import.meta.env.VITE_CLAUDE_API_KEY
+  if (!apiKey) {
+    throw new Error('Claude API-nyckel saknas. Kontrollera VITE_CLAUDE_API_KEY i .env.local.')
+  }
+  const response = await fetch(CLAUDE_API_URL, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': apiKey,
+      'anthropic-version': '2023-06-01',
+      'anthropic-beta': FALLBACK_BETA,
+      'anthropic-dangerous-direct-browser-access': 'true',
+    },
+    body: JSON.stringify({
+      model: MODEL,
+      // Avböjer modellen en förfrågan kör Anthropic om den på en reservmodell
+      // i samma anrop. "default" låter dem välja – inget modellnamn att underhålla.
+      fallbacks: 'default',
+      output_config: { effort },
+      ...body,
+    }),
+  })
+  if (!response.ok) {
+    const errorBody = await response.text()
+    throw new Error(`Claude API-fel (${response.status}): ${errorBody}`)
+  }
+  const data = await response.json()
+  // Måste kontrolleras FÖRE innehållet läses – ett avböjt svar saknar innehåll.
+  if (data?.stop_reason === 'refusal') {
+    throw new Error('AI-tjänsten avböjde att behandla innehållet. Försök igen – kontakta administratören om det upprepas.')
+  }
+  return data
+}
+
+/**
+ * Ett anrop där svaret ska komma som ett verktygsanrop (strukturerad data).
+ * Modellen kan inte tvingas, så vi kontrollerar att anropet kom och försöker
+ * en gång till om det uteblev.
+ *
+ * @returns {Promise<object>} verktygets indata
+ */
+async function callClaudeTool(body, tool, opts) {
+  const request = {
+    ...body,
+    tools: [tool],
+    tool_choice: { type: 'auto' },
+    system: `${body.system}\nSvara ALLTID genom att anropa verktyget ${tool.name}. Skriv ingen annan text.`,
+  }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const data = await callClaude(request, opts)
+    if (data?.stop_reason === 'max_tokens') {
+      throw new Error('Svaret blev för långt och klipptes av – försök igen, eller dela upp dokumentet.')
+    }
+    const block = data?.content?.find?.((b) => b.type === 'tool_use' && b.name === tool.name)
+    if (block) return block.input
+  }
+  throw new Error('Inget tool_use-block i svaret')
+}
 
 export const CATEGORY_ENUM = [
   'Mjukvaruutveckling & programmering',
@@ -175,36 +257,14 @@ export async function extractCompetencies(file, fileType, onProgress = () => {})
 
   onProgress('Skickar till Claude...', 30)
 
-  const requestBody = {
-    model: MODEL,
-    max_tokens: 8000,
-    system: SYSTEM_PROMPT,
-    tools: [COMPETENCY_TOOL],
-    tool_choice: { type: 'tool', name: 'save_competencies' },
-    messages: [{ role: 'user', content: messageContent }],
-  }
-
-  const response = await fetch(CLAUDE_API_URL, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-api-key': apiKey,
-      'anthropic-version': '2023-06-01',
-      'anthropic-dangerous-direct-browser-access': 'true',
-    },
-    body: JSON.stringify(requestBody),
-  })
-
-  if (!response.ok) {
-    const errorBody = await response.text()
-    throw new Error(`Claude API-fel (${response.status}): ${errorBody}`)
-  }
+  const input = await callClaudeTool(
+    { max_tokens: 16000, system: SYSTEM_PROMPT, messages: [{ role: 'user', content: messageContent }] },
+    COMPETENCY_TOOL,
+    { effort: EFFORT.extract }
+  )
 
   onProgress('Analyserar kompetenser...', 60)
-  const data = await response.json()
-  const toolBlock = data?.content?.find?.((b) => b.type === 'tool_use')
-  if (!toolBlock) throw new Error('Inget tool_use-block i svaret')
-  const competencies = toolBlock.input?.competencies
+  const competencies = input?.competencies
   if (!Array.isArray(competencies) || competencies.length === 0) {
     throw new Error(
       'Kunde inte läsa ut kompetenser ur svaret (möjligen avklippt) – försök igen.'
@@ -237,36 +297,19 @@ export async function recategorizeCompetencies(competencies) {
     description: c.description || c.beskrivning || '',
   }))
 
-  const response = await fetch(CLAUDE_API_URL, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-api-key': apiKey,
-      'anthropic-version': '2023-06-01',
-      'anthropic-dangerous-direct-browser-access': 'true',
-    },
-    body: JSON.stringify({
-      model: MODEL,
-      max_tokens: 8000,
+  const toolInput = await callClaudeTool(
+    {
+      max_tokens: 16000,
       system: RECATEGORIZE_SYSTEM_PROMPT,
-      tools: [COMPETENCY_TOOL],
-      tool_choice: { type: 'tool', name: 'save_competencies' },
       messages: [{
         role: 'user',
         content: `Kategorisera dessa kompetenser och tilldela rätt category och tags:\n\n${JSON.stringify(input, null, 2)}`,
       }],
-    }),
-  })
-
-  if (!response.ok) {
-    const errorBody = await response.text()
-    throw new Error(`Claude API-fel (${response.status}): ${errorBody}`)
-  }
-
-  const data = await response.json()
-  const toolBlock = data?.content?.find?.((b) => b.type === 'tool_use')
-  if (!toolBlock) throw new Error('Inget tool_use-block i svaret')
-  const recategorized = toolBlock.input?.competencies
+    },
+    COMPETENCY_TOOL,
+    { effort: EFFORT.extract }
+  )
+  const recategorized = toolInput?.competencies
   if (!Array.isArray(recategorized) || recategorized.length === 0) {
     throw new Error(
       'Kunde inte läsa ut omkategoriserade kompetenser ur svaret – försök igen.'
@@ -359,30 +402,16 @@ export async function analyzeJobPosting(jobText, companyInfo, competencies, onPr
   onProgress('Matchar mot kompetensbanken...', 30)
 
   const requestBody = {
-    model: MODEL,
-    max_tokens: 8000,
+    // Tänkandet räknas in i taket, och den nya modellen räknar ~30 % fler
+    // tokens för samma text – därför högre än de 8000 som gällde förut.
+    max_tokens: 16000,
     system: JOB_ANALYSIS_SYSTEM_PROMPT,
     messages: [{ role: 'user', content: userMessage }],
   }
 
-  const response = await fetch(CLAUDE_API_URL, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-api-key': apiKey,
-      'anthropic-version': '2023-06-01',
-      'anthropic-dangerous-direct-browser-access': 'true',
-    },
-    body: JSON.stringify(requestBody),
-  })
-
-  if (!response.ok) {
-    const errorBody = await response.text()
-    throw new Error(`Claude API-fel (${response.status}): ${errorBody}`)
-  }
+  const data = await callClaude(requestBody, { effort: EFFORT.judge })
 
   onProgress('Genererar intervjufrågor...', 65)
-  const data = await response.json()
   const rawText = firstTextBlock(data)
 
   onProgress('Skapar gap-analys...', 90)
@@ -477,28 +506,12 @@ export async function generateInterviewQuestions(jobText, companyInfo, competenc
   }
   parts.push('', '## Kandidatens kompetensbank', JSON.stringify(sanitizeCompetencies(competencies), null, 2))
 
-  const response = await fetch(CLAUDE_API_URL, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-api-key': apiKey,
-      'anthropic-version': '2023-06-01',
-      'anthropic-dangerous-direct-browser-access': 'true',
-    },
-    body: JSON.stringify({
-      model: MODEL,
-      max_tokens: 4000,
-      system: buildQuestionsSystemPrompt(language),
-      messages: [{ role: 'user', content: parts.join('\n') }],
-    }),
-  })
+  const data = await callClaude({
+    max_tokens: 8000,
+    system: buildQuestionsSystemPrompt(language),
+    messages: [{ role: 'user', content: parts.join('\n') }],
+  }, { effort: EFFORT.write })
 
-  if (!response.ok) {
-    const errorBody = await response.text()
-    throw new Error(`Claude API-fel (${response.status}): ${errorBody}`)
-  }
-
-  const data = await response.json()
   const parsed = extractJsonObject(firstTextBlock(data))
   const questions = parsed?.questions
   if (!Array.isArray(questions) || questions.length === 0) {
@@ -622,28 +635,12 @@ export async function analyzeInterviewFeedback(transcript, jobTitle, company, co
     `Jobbroll: ${jobTitle} på ${company}\n\n` +
     `Frågor och svar:\n${JSON.stringify(transcript, null, 2)}`
 
-  const response = await fetch(CLAUDE_API_URL, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-api-key': apiKey,
-      'anthropic-version': '2023-06-01',
-      'anthropic-dangerous-direct-browser-access': 'true',
-    },
-    body: JSON.stringify({
-      model: MODEL,
-      max_tokens: 3000,
-      system: buildFeedbackSystemPrompt(interviewConfig.language),
-      messages: [{ role: 'user', content: userMessage }],
-    }),
-  })
+  const data = await callClaude({
+    max_tokens: 8000,
+    system: buildFeedbackSystemPrompt(interviewConfig.language),
+    messages: [{ role: 'user', content: userMessage }],
+  }, { effort: EFFORT.judge })
 
-  if (!response.ok) {
-    const errorBody = await response.text()
-    throw new Error(`Claude API-fel (${response.status}): ${errorBody}`)
-  }
-
-  const data = await response.json()
   const rawText = firstTextBlock(data)
   return normalizeInterviewFeedback(extractJsonObject(rawText))
 }

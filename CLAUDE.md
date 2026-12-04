@@ -19,7 +19,8 @@ Färger ALDRIG som hex – alltid Boulder-tokens (se Designsystem nedan).
 ## Tech Stack
 - React + Vite, HashRouter, Tailwind CSS
 - Firebase (Firestore + Auth + Storage), Blaze-plan
-- Claude API (kompetensextraktion, jobbanalys, feedback)
+- Claude API (kompetensextraktion, jobbanalys, feedback) – modell `claude-sonnet-5-5`,
+  se "Claude-modell och anrop"
 - OpenAI Whisper (STT) + TTS via Vercel-proxy
 - GitHub Pages via GitHub Actions CI/CD
 - Lokal dev: localhost:5173
@@ -295,6 +296,28 @@ Inte en mobilapp – samma sidor ska gå att använda i telefonen. Desktop (≥1
 - Fokus: Mix (alternativ: Erfarenhet, Kompetens, Situation)
 - Svårighetsgrad: Standard (alternativ: Avslappnad, Standard, Hård)
 - Språk: Svenska (alternativ: Svenska, English) – per SESSION, inte per uppdrag
+
+## Claude-modell och anrop (claude.js, 2026-12-04)
+- `claude-sonnet-4-5` STÄNGDES av Anthropic 2026-11-30 – alla anrop gav 404 (CV-tolkning,
+  uppdragsanalys, engelska frågor, feedback). Upptäcktes 2026-12-04 via en säljare; syntes INTE
+  i Driftöversikten eftersom Claude-fel utanför intervjun inte loggas där. Efterträdaren i
+  samma klass är `claude-sonnet-5-5` (billigare per token, snabbare: uppdragsanalys ~20–30 s).
+- ALLA anrop går genom `callClaude()` (text/JSON) eller `callClaudeTool()` (strukturerad data).
+  Lägg aldrig till ett eget `fetch` mot Claude – då missas det som samlats där:
+  - Modellen tänker ALLTID innan den svarar och tänkandet räknas in i `max_tokens`. Den räknar
+    dessutom ~30 % fler tokens för samma text. Därför höga tak (8000–16000) och uttalad
+    ansträngning: `EFFORT.extract`/`write` = low, `EFFORT.judge` (kravmatchning, feedback) = medium.
+  - Ett verktyg kan inte TVINGAS (`tool_choice: tool/any` ger 400). `callClaudeTool` ber om
+    anropet, kontrollerar att det kom och försöker en gång till.
+  - Modellen kan avböja (`stop_reason: 'refusal'`). `fallbacks: 'default'` + beta-rubriken
+    `server-side-fallback-2026-07-01` låter Anthropic köra om på en reservmodell i samma anrop;
+    annars visas ett begripligt fel. Rubriken är CORS-godkänd (verifierat).
+  - Läs svarsblock på `type`, aldrig på plats – första blocket kan vara ett tänkande-block.
+- Kravmatchningen blev STRÄNGARE med den nya modellen (Android-CV mot Android-uppdrag: 6 av 9
+  starka, tidigare 11 av 12; projektledar-CV: 1). Betygsskalan är kalibrerad i prompten men kan
+  ha förskjutits. `npm run test:e2e` är regressionstestet.
+- Nästa modellbyte: bevaka Anthropics avvecklingslista
+  (platform.claude.com/docs/en/about-claude/model-deprecations) i god tid.
 
 ## Intervjuspråk (svenska/engelska)
 
