@@ -8,7 +8,10 @@ const APP_VERSION = `${new Date().toISOString().slice(0, 10)}-${(process.env.GIT
 
 export default defineConfig({
   plugins: [react()],
-  base: '/interview-prep/',
+  // Appen ligger i roten på intervjucoach.boulder.se (egen domän sedan 2026-12-04).
+  // Den gamla adressen christianbjornegren-prog.github.io/interview-prep/ skickas
+  // vidare hit av GitHub.
+  base: '/',
   define: {
     __APP_VERSION__: JSON.stringify(APP_VERSION),
   },

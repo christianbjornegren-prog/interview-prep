@@ -22,7 +22,12 @@ Färger ALDRIG som hex – alltid Boulder-tokens (se Designsystem nedan).
 - Claude API (kompetensextraktion, jobbanalys, kravmall, feedback) – modell `claude-sonnet-5-5`,
   se "Claude-modell och anrop"
 - OpenAI Whisper (STT) + TTS via Vercel-proxy
-- GitHub Pages via GitHub Actions CI/CD
+- GitHub Pages via GitHub Actions CI/CD, på egen domän https://intervjucoach.boulder.se
+  (sedan 2026-12-04; CNAME i boulder.se:s Azure DNS → christianbjornegren-prog.github.io,
+  satt av Boulders IT). Vite `base: '/'`. Gamla github.io/interview-prep/ skickas vidare hit.
+  Byts domänen igen måste base och domänen i GitHub Settings → Pages ändras SAMTIDIGT,
+  annars blir sidan tom (skriptfilerna hamnar på fel sökväg). Nya domäner måste även
+  läggas till i Firebase → Authentication → Authorized domains (annars nekas inloggningen).
 - Lokal dev: localhost:5173
 
 ## Arkitektur
