@@ -14,8 +14,21 @@ import { useUser } from '../components/AuthGate'
 import {
   analyzeJobPosting,
   generateInterviewQuestions,
+  generateTechnicalQuestions,
   sanitizeCompetencies,
 } from '../lib/claude'
+import {
+  TECH_FOCUS,
+  TRACKS,
+  currentTechQuestions,
+  findKrav,
+  hasKravspec,
+  kindLabel,
+  kravspecSummary,
+  normalizeTrack,
+  trackForFocus,
+} from '../lib/kravspec'
+import JobKravspecCard from '../components/JobKravspecCard'
 import {
   resolveRequirements,
   deriveGapBuckets,
@@ -48,6 +61,20 @@ const FOCUS_TO_CATEGORY = {
   Situation: 'situation',
 }
 
+/**
+ * Vilka frågor som ställs, givet konfigurationen. Samma funktion används av
+ * förhandsvisningen och av starten, så det som visas är det som ställs.
+ * Tekniska frågor ligger redan i prioritetsordning och filtreras inte på fokus.
+ */
+function selectInterviewQuestions(sourceQuestions, config) {
+  const list = Array.isArray(sourceQuestions) ? sourceQuestions : []
+  if (normalizeTrack(config.track) === TRACKS.TECHNICAL) return list.slice(0, config.numQuestions)
+  const categoryKey = FOCUS_TO_CATEGORY[config.focus]
+  const filtered = categoryKey ? list.filter((q) => q.category === categoryKey) : list
+  const pool = filtered.length > 0 ? filtered : list
+  return pool.slice(0, config.numQuestions)
+}
+
 // ── Page ─────────────────────────────────────────────────────────────────
 
 export default function JobPage() {
@@ -77,7 +104,9 @@ export default function JobPage() {
     difficulty: 'Standard',
     language: DEFAULT_LANGUAGE,
   })
-  const [preparing, setPreparing] = useState(false)
+  // Vad som förbereds just nu ('' = inget). Visas på startknappen och i
+  // förhandsvisningen medan frågor skapas.
+  const [preparing, setPreparing] = useState('')
   const [prepareError, setPrepareError] = useState('')
 
   // CV:n för uppdragets ägare. Uppdraget pekar ut EXAKT ETT av dem (cvId) –
@@ -177,6 +206,8 @@ export default function JobPage() {
     setShowConfig(true)
   }
 
+  const specAvailable = hasKravspec(job)
+
   // Svenska frågor finns sedan uppdraget skapades. Engelska genereras först när
   // någon faktiskt väljer engelska, och sparas bredvid de svenska (questionsEn)
   // – de svenska rörs aldrig, så äldre uppdrag är oförändrade.
@@ -190,7 +221,7 @@ export default function JobPage() {
     // skulle den engelska rösten läsa den svenska titeln för evigt.
     if (existing.length > 0 && job.jobTitleEn) return existing
 
-    setPreparing(true)
+    setPreparing('Skapar engelska frågor...')
     setPrepareError('')
     try {
       const result = await generateInterviewQuestions(
@@ -211,17 +242,71 @@ export default function JobPage() {
       setPrepareError(err.message ?? 'Kunde inte generera engelska frågor. Försök igen.')
       return null
     } finally {
-      setPreparing(false)
+      setPreparing('')
     }
   }
 
-  // Genereringen sker när språket VÄLJS, inte när intervjun startar. Då syns
-  // väntan på rätt ställe och förhandsvisningen kan visa de riktiga frågorna.
+  // Tekniska frågor (Fokus "Teknisk") bygger på kravmallen. De skapas
+  // normalt när kravmallen laddas upp. Saknas de – CV:t har bytts, eller
+  // engelska har valts för första gången – skapas de här, på samma sätt som
+  // de engelska frågorna. Returnerar frågorna, eller null vid fel.
+  async function ensureTechQuestions(language) {
+    const english = isEnglish(language)
+    const field = english ? 'questionsTechEn' : 'questionsTech'
+    // Frågor av en äldre utformning räknas som saknade och skapas om.
+    const existing = currentTechQuestions(job[field])
+    if (existing.length > 0 && (!english || job.jobTitleEn)) return existing
+
+    setPreparing(english ? 'Skapar tekniska frågor på engelska...' : 'Skapar tekniska frågor...')
+    setPrepareError('')
+    try {
+      const result = await generateTechnicalQuestions({
+        kravspec: job.kravspec,
+        jobText: job.rawJobText ?? '',
+        jobTitle: job.jobTitle ?? '',
+        company: job.company ?? '',
+        competencies: cvCompetencies(jobCv),
+        language,
+      })
+      await updateDoc(doc(db, 'users', uid, 'jobs', jobId), {
+        [field]: result.questions,
+        ...(english && !job.jobTitleEn ? { jobTitleEn: result.jobTitle || job.jobTitle || '' } : {}),
+      })
+      return result.questions
+    } catch (err) {
+      console.error('Kunde inte skapa tekniska frågor:', err)
+      setPrepareError(err.message ?? 'Kunde inte skapa tekniska frågor. Försök igen.')
+      return null
+    } finally {
+      setPreparing('')
+    }
+  }
+
+  // Frågorna som gäller för vald intervjutyp och valt språk – skapar dem om
+  // de saknas. Returnerar null vid fel.
+  function ensureQuestions(track, language) {
+    if (normalizeTrack(track) === TRACKS.TECHNICAL) return ensureTechQuestions(language)
+    return isEnglish(language) ? ensureEnglishQuestions() : Promise.resolve(questions)
+  }
+
+  // Tekniskt spår = Fokus "Teknisk", och bara om uppdraget har en kravmall.
+  const trackFor = (focus) => (specAvailable ? trackForFocus(focus) : TRACKS.GENERAL)
+
+  // Genereringen sker när språket eller fokus VÄLJS, inte när intervjun
+  // startar. Då syns väntan på rätt ställe och förhandsvisningen kan visa de
+  // riktiga frågorna.
   function handleLanguageChange(value) {
     const lang = normalizeLanguage(value)
     setConfig((c) => ({ ...c, language: lang }))
     setPrepareError('')
-    if (isEnglish(lang)) ensureEnglishQuestions()
+    ensureQuestions(trackFor(config.focus), lang)
+  }
+
+  function handleFocusChange(focus) {
+    if (focus === TECH_FOCUS && !specAvailable) return
+    setConfig((c) => ({ ...c, focus }))
+    setPrepareError('')
+    ensureQuestions(trackFor(focus), config.language)
   }
 
   async function launchInterview() {
@@ -231,22 +316,17 @@ export default function JobPage() {
     // iPhone spelar bara upp ljud som låsts upp av ett tryck. Se lib/audioUnlock.js.
     unlockAudio()
     const language = normalizeLanguage(config.language)
+    const track = trackFor(config.focus)
+    // Teknisk utan kravmall kan inte väljas, men ett kvarglömt val ska aldrig
+    // ge en intervju utan frågor – fall tillbaka på Mix.
+    const focus = config.focus === TECH_FOCUS && track !== TRACKS.TECHNICAL ? 'Mix' : config.focus
 
-    let sourceQuestions = questions
-    if (isEnglish(language)) {
-      const english = await ensureEnglishQuestions()
-      if (!english) return
-      sourceQuestions = english
-    }
+    const sourceQuestions = await ensureQuestions(track, language)
+    if (!sourceQuestions) return
 
-    const categoryKey = FOCUS_TO_CATEGORY[config.focus]
-    const filtered = categoryKey
-      ? sourceQuestions.filter((q) => q.category === categoryKey)
-      : sourceQuestions
-    const pool = filtered.length > 0 ? filtered : sourceQuestions
-    const selectedQuestions = pool.slice(0, config.numQuestions)
+    const selectedQuestions = selectInterviewQuestions(sourceQuestions, { ...config, focus, track })
     navigate(`/intervju-tts/${jobId}`, {
-      state: { ...config, language, selectedQuestions },
+      state: { ...config, focus, language, track, selectedQuestions },
     })
   }
 
@@ -260,7 +340,10 @@ export default function JobPage() {
       const result = await analyzeJobPosting(
         job.rawJobText ?? job.summary ?? '',
         job.companyInfo ?? '',
-        sanitizeCompetencies(cvCompetencies(latest ?? jobCv))
+        sanitizeCompetencies(cvCompetencies(latest ?? jobCv)),
+        undefined,
+        // Har uppdraget en kravmall utgår kravanalysen från den.
+        { kravspec: specAvailable ? job.kravspec : null }
       )
       await updateDoc(doc(db, 'users', uid, 'jobs', jobId), {
         requirements: result.requirements ?? [],
@@ -341,13 +424,16 @@ export default function JobPage() {
         loadingCvs ? (
           <p className="text-xs" style={{ color: 'var(--color-text-secondary)' }}>Laddar CV...</p>
         ) : (
-          <JobCvPicker
-            job={job}
-            cvs={cvs}
-            store={cvStore}
-            onChanged={reloadCvs}
-            variant="banner"
-          />
+          <>
+            <JobCvPicker
+              job={job}
+              cvs={cvs}
+              store={cvStore}
+              onChanged={reloadCvs}
+              variant="banner"
+            />
+            <JobKravspecCard job={job} cv={jobCv} store={cvStore} />
+          </>
         )
       )}
 
@@ -361,7 +447,11 @@ export default function JobPage() {
           preparing={preparing}
           prepareError={prepareError}
           onLanguageChange={handleLanguageChange}
+          onFocusChange={handleFocusChange}
           englishQuestions={Array.isArray(job.questionsEn) ? job.questionsEn : []}
+          techQuestions={currentTechQuestions(job.questionsTech)}
+          techQuestionsEn={currentTechQuestions(job.questionsTechEn)}
+          specAvailable={specAvailable}
         />
       ) : (
         <>
@@ -534,6 +624,10 @@ function PrepTab({ job, onRefreshGap, refreshingGap, refreshError, cvLinked, loa
     strengths: buckets.styrkor.length,
   }
 
+  // Kravmallen (om uppdraget har en). Krav i analysen pekar tillbaka på
+  // kravmallens rader via `ref` – saknas ref eller kravmall visas ingen märkning.
+  const spec = hasKravspec(job) ? job.kravspec : null
+
   const sections = Array.isArray(job.sections) ? job.sections : []
   const rawText = job.rawJobText || job.description || job.jobDescription || ''
   const descBlocks = useMemo(() => parseJobDescription(rawText), [rawText])
@@ -607,10 +701,10 @@ function PrepTab({ job, onRefreshGap, refreshingGap, refreshError, cvLinked, loa
 
           {/* e. prioritera, f. förbered, g. styrkor – allt fullbredd */}
           <section id="sec-prioritera" className="scroll-mt-4 max-desktop:scroll-mt-20">
-            <PrioritizeSection items={buckets.prioritera} />
+            <PrioritizeSection items={buckets.prioritera} spec={spec} />
           </section>
           <section id="sec-forbered" className="scroll-mt-4 max-desktop:scroll-mt-20">
-            <PrepareSection items={buckets.förbered} />
+            <PrepareSection items={buckets.förbered} spec={spec} />
           </section>
           <section id="sec-styrkor" className="scroll-mt-4 max-desktop:scroll-mt-20">
             <StrengthsSection items={buckets.styrkor} />
@@ -621,6 +715,13 @@ function PrepTab({ job, onRefreshGap, refreshingGap, refreshError, cvLinked, loa
           Ingen analys tillgänglig än.
         </p>
       ) : null}
+
+      {/* Kravmallen: de formella kraven och hur de besvarats i anbudet */}
+      {spec && (
+        <section id="sec-kravmall" className="scroll-mt-4 max-desktop:scroll-mt-20 pt-6 border-t" style={{ borderColor: 'var(--color-border-default)' }}>
+          <KravspecSection spec={spec} />
+        </section>
+      )}
 
       {/* h. hela uppdragsbeskrivningen längst ned */}
       {hasDescription && (
@@ -729,7 +830,7 @@ function MetaPill({ label, value }) {
   )
 }
 
-function PrioritizeSection({ items }) {
+function PrioritizeSection({ items, spec }) {
   return (
     <div>
       <SectionHeading wf={WF.prioritera} title="Prioritera dessa" count={items.length} titleColor="var(--color-feedback-warning)" />
@@ -751,6 +852,7 @@ function PrioritizeSection({ items }) {
               <div className="flex flex-wrap gap-2 text-xs">
                 <MetaPill label="Krav" value={r.importance} />
                 <MetaPill label="Din matchning" value={r.match} />
+                {findKrav(spec, r.ref) && <MetaPill label="Kravmall" value={kindLabel(findKrav(spec, r.ref))} />}
               </div>
               {r.howToAddress && (
                 <div className="rounded-lg p-3" style={{ backgroundColor: 'var(--color-background-primary)', border: '1px solid var(--color-border-default)' }}>
@@ -768,7 +870,7 @@ function PrioritizeSection({ items }) {
 
 // ── f. Förbered dig på (neutral, ingen varningsfärg) ──────────────────────
 
-function PrepareSection({ items }) {
+function PrepareSection({ items, spec }) {
   return (
     <div>
       <SectionHeading wf={WF.forbered} title="Förbered dig på" count={items.length} titleColor="var(--color-text-primary)" />
@@ -782,7 +884,14 @@ function PrepareSection({ items }) {
               className="flex items-center gap-3 rounded-lg p-3"
               style={{ backgroundColor: 'var(--color-background-primary)', border: '1px solid var(--color-border-default)' }}
             >
-              <span className="text-sm text-text-primary flex-1 min-w-0">{r.requirement}</span>
+              <span className="text-sm text-text-primary flex-1 min-w-0">
+                {r.requirement}
+                {findKrav(spec, r.ref) && (
+                  <span className="block text-xs mt-0.5" style={{ color: 'var(--color-text-secondary)' }}>
+                    Kravmall: {kindLabel(findKrav(spec, r.ref))}
+                  </span>
+                )}
+              </span>
               <span
                 className="text-xs font-medium px-2 py-0.5 rounded-full shrink-0"
                 style={{ backgroundColor: 'var(--color-tag-neutral-background)', color: 'var(--color-text-secondary)', border: '1px solid var(--color-border-default)' }}
@@ -818,6 +927,70 @@ function StrengthsSection({ items }) {
             </span>
           ))}
         </div>
+      )}
+    </div>
+  )
+}
+
+// ── Kravmallen: formella krav och svaren i anbudet ────────────────────────
+// Konsulten har ofta inte själv fyllt i mallen – här står vad som angetts för
+// hens räkning, så att hen kan stå för det i rummet. Neutral, ingen varningsfärg.
+
+function KravspecSection({ spec }) {
+  const [open, setOpen] = useState(false)
+  const s = kravspecSummary(spec)
+  return (
+    <div>
+      <div className="flex items-start justify-between gap-4 flex-wrap mb-3">
+        <div>
+          <SectionLabel noMargin>Kravmallen</SectionLabel>
+          <p className="text-sm mt-1" style={{ color: 'var(--color-text-secondary)' }}>
+            {s.total} krav{s.answered > 0 ? ' – med svaren som angetts i anbudet. Det är dem en tekniker utgår från.' : '.'}
+          </p>
+        </div>
+        <button
+          onClick={() => setOpen((v) => !v)}
+          aria-expanded={open}
+          className="text-sm text-link-text hover:underline tap-target shrink-0"
+        >
+          {open ? 'Dölj kraven' : 'Visa kraven'}
+        </button>
+      </div>
+      {open && (
+        <ul className="space-y-2">
+          {spec.requirements.map((k) => (
+            <li
+              key={k.id}
+              className="rounded-lg p-4 space-y-2"
+              style={{ backgroundColor: 'var(--color-background-primary)', border: '1px solid var(--color-border-default)' }}
+            >
+              <div className="flex items-start justify-between gap-3">
+                <p className="text-sm text-text-primary" style={{ fontWeight: 500 }}>{k.requirement}</p>
+                <span
+                  className="text-xs font-medium px-2 py-0.5 rounded-full shrink-0 whitespace-nowrap"
+                  style={{ backgroundColor: 'var(--color-tag-neutral-background)', color: 'var(--color-text-secondary)', border: '1px solid var(--color-border-default)' }}
+                >
+                  {kindLabel(k)}
+                </span>
+              </div>
+              {k.response ? (
+                <p className="text-sm leading-relaxed" style={{ color: 'var(--color-text-primary)' }}>
+                  <span className="text-xs font-semibold" style={{ color: 'var(--color-text-secondary)' }}>Svar i kravmallen: </span>
+                  {k.response}
+                </p>
+              ) : (
+                <p className="text-xs" style={{ color: 'var(--color-text-secondary)' }}>
+                  {k.fulfilled === 'ej angivet' ? 'Inget svar ifyllt i kravmallen.' : `Svar i kravmallen: ${k.fulfilled === 'ja' ? 'Ja' : 'Nej'}`}
+                </p>
+              )}
+            </li>
+          ))}
+          {spec.personalTraits?.length > 0 && (
+            <li className="text-sm pt-1" style={{ color: 'var(--color-text-secondary)' }}>
+              Personliga egenskaper som efterfrågas: {spec.personalTraits.join(', ')}.
+            </li>
+          )}
+        </ul>
       )}
     </div>
   )
@@ -923,6 +1096,15 @@ function HistoryTab({ feedbacks, loading, canStart, blockedMessage, onNavigate, 
                       EN
                     </span>
                   )}
+                  {normalizeTrack(feedback.track) === TRACKS.TECHNICAL && (
+                    <span
+                      className="text-xs font-medium px-2 py-0.5 rounded-full shrink-0"
+                      style={{ backgroundColor: 'var(--color-action-secondary-background-hover)', color: 'var(--color-text-primary)', border: '1px solid color-mix(in srgb, var(--color-accent-purple) 30%, transparent)' }}
+                      title="Teknisk intervju utifrån kravmallen"
+                    >
+                      Teknisk
+                    </span>
+                  )}
                 </div>
                 {feedback.interviewer && (
                   <p className="text-xs mt-1" style={{ color: 'var(--color-text-secondary)' }}>
@@ -969,7 +1151,7 @@ const DIFFICULTY_COLOR = {
   Hård:       'var(--color-feedback-error)',
 }
 
-function OptionGroup({ label, options, value, onChange, renderLabel = (o) => o }) {
+function OptionGroup({ label, options, value, onChange, renderLabel = (o) => o, disabledOptions = [], hint }) {
   return (
     <div className="space-y-2">
       <p className="text-xs font-semibold uppercase tracking-widest" style={{ color: 'var(--color-accent-purple)' }}>
@@ -980,7 +1162,8 @@ function OptionGroup({ label, options, value, onChange, renderLabel = (o) => o }
           <button
             key={opt}
             onClick={() => onChange(opt)}
-            className="px-4 py-2 max-sm:py-3 rounded-lg text-sm font-medium transition-colors"
+            disabled={disabledOptions.includes(opt)}
+            className="px-4 py-2 max-sm:py-3 rounded-lg text-sm font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
             style={
               value === opt
                 ? { backgroundColor: 'var(--color-action-primary-background)', color: 'var(--color-action-primary-text)' }
@@ -991,23 +1174,31 @@ function OptionGroup({ label, options, value, onChange, renderLabel = (o) => o }
           </button>
         ))}
       </div>
+      {hint && (
+        <p className="text-xs leading-relaxed" style={{ color: 'var(--color-text-secondary)' }}>{hint}</p>
+      )}
     </div>
   )
 }
 
 function InterviewConfigScreen({
   config, onChange, questions, onStart, onBack,
-  preparing, prepareError, onLanguageChange, englishQuestions,
+  preparing, prepareError, onLanguageChange, onFocusChange, englishQuestions,
+  techQuestions, techQuestionsEn, specAvailable,
 }) {
   // Förhandsvisningen visar de frågor som FAKTISKT kommer att ställas.
   const english = isEnglish(config.language)
-  const sourceQuestions = english ? englishQuestions : questions
-  const categoryKey = FOCUS_TO_CATEGORY[config.focus]
-  const filtered = categoryKey
-    ? sourceQuestions.filter((q) => q.category === categoryKey)
-    : sourceQuestions
-  const pool = filtered.length > 0 ? filtered : sourceQuestions
-  const previewQuestions = pool.slice(0, config.numQuestions)
+  // "Teknisk" under Fokus = frågor utifrån kravmallen. Övriga fokus är den
+  // vanliga intervjun, exakt som förut.
+  const technical = specAvailable && config.focus === TECH_FOCUS
+  const sourceQuestions = technical
+    ? (english ? techQuestionsEn : techQuestions)
+    : (english ? englishQuestions : questions)
+  const previewQuestions = selectInterviewQuestions(sourceQuestions, {
+    ...config,
+    focus: technical || config.focus !== TECH_FOCUS ? config.focus : 'Mix',
+    track: technical ? TRACKS.TECHNICAL : TRACKS.GENERAL,
+  })
   const diffColor = DIFFICULTY_COLOR[config.difficulty] ?? 'var(--color-text-secondary)'
 
   return (
@@ -1034,11 +1225,21 @@ function InterviewConfigScreen({
             value={config.numQuestions}
             onChange={(v) => onChange((c) => ({ ...c, numQuestions: v }))}
           />
+          {/* Teknisk = frågor utifrån uppdragets kravmall. Utan kravmall är
+              valet synligt men låst, så att det går att upptäcka. */}
           <OptionGroup
             label="Fokus"
-            options={['Mix', 'Erfarenhet', 'Kompetens', 'Situation']}
+            options={['Mix', 'Erfarenhet', 'Kompetens', 'Situation', TECH_FOCUS]}
             value={config.focus}
-            onChange={(v) => onChange((c) => ({ ...c, focus: v }))}
+            onChange={onFocusChange}
+            disabledOptions={specAvailable ? [] : [TECH_FOCUS]}
+            hint={
+              !specAvailable
+                ? 'Teknisk bygger på uppdragets kravmall. Ladda upp den på uppdragssidan för att låsa upp valet.'
+                : technical
+                ? 'Tekniskt inriktade frågor utifrån uppdragets kravmall.'
+                : ''
+            }
           />
           <OptionGroup
             label="Svårighetsgrad"
@@ -1062,8 +1263,8 @@ function InterviewConfigScreen({
             onClick={onStart}
             label="Starta intervju"
             disabled={previewQuestions.length === 0}
-            loading={preparing}
-            loadingLabel="Skapar engelska frågor..."
+            loading={!!preparing}
+            loadingLabel={preparing || 'Förbereder...'}
             fullWidth
           />
           <div
@@ -1097,20 +1298,22 @@ function InterviewConfigScreen({
             >
               <Spinner />
               <div>
-                <p className="text-sm text-text-primary">Skapar engelska frågor...</p>
+                <p className="text-sm text-text-primary">{preparing}</p>
                 <p className="text-xs mt-0.5" style={{ color: 'var(--color-text-secondary)' }}>
-                  Det tar några sekunder. De sparas och återanvänds nästa gång.
+                  Det tar en liten stund. De sparas och återanvänds nästa gång.
                 </p>
               </div>
             </div>
           ) : previewQuestions.length === 0 ? (
             <p className="text-sm" style={{ color: 'var(--color-text-secondary)' }}>
-              Inga frågor matchar valt fokus.
+{technical ? 'De tekniska frågorna är inte skapade än. Tryck på Teknisk igen för att skapa dem.' : 'Inga frågor matchar valt fokus.'}
             </p>
           ) : (
             <ul className="space-y-2">
               {previewQuestions.map((q, i) => {
-                const cat = CAT_META[q.category]
+                const cat = technical
+                  ? { label: 'Teknisk', color: 'var(--color-tag-teal-1)' }
+                  : CAT_META[q.category]
                 return (
                   <li
                     key={i}

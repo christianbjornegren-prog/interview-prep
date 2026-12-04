@@ -25,11 +25,30 @@ export const CV_UPLOAD_STEPS = [
   { phase: 'cv-save', afterMs: 0, label: 'Sparar CV:t', subtext: 'Sparar CV:t och dess kompetenser...' },
 ]
 
+/** Steg för att läsa en kravmall. */
+export const SPEC_STEPS = [
+  { phase: 'spec', afterMs: 0, label: 'Läser kravmallen', subtext: 'Plockar ut obligatoriska krav, mervärdeskrav och svaren...' },
+]
+
 /**
  * Steg för att analysera ett uppdrag (mot ett CV om ett finns).
- * @param {{ hasCv?: boolean }} [opts]
+ * @param {{ hasCv?: boolean, hasSpec?: boolean }} [opts]
+ *   hasSpec lägger till ett tidsstyrt understeg för de tekniska frågorna –
+ *   de skapas parallellt med analysen, i samma fas.
  */
-export function buildJobAnalysisSteps({ hasCv = true } = {}) {
+export function buildJobAnalysisSteps({ hasCv = true, hasSpec = false } = {}) {
+  if (hasSpec) {
+    return [
+      { phase: 'job', afterMs: 0, label: 'Läser uppdraget', subtext: 'Tolkar annonsen och kraven...' },
+      hasCv
+        ? { phase: 'job', afterMs: 6000, label: 'Matchar kravmallen mot CV:t', subtext: 'Jämför varje krav i kravmallen med CV:ts kompetenser...' }
+        : { phase: 'job', afterMs: 6000, label: 'Analyserar kravmallen', subtext: 'Sorterar krav efter hur viktiga de är...' },
+      { phase: 'job', afterMs: 18000, label: 'Skapar intervjufrågor', subtext: 'Skräddarsyr frågor för uppdraget...' },
+      ...(hasCv ? [{ phase: 'job', afterMs: 30000, label: 'Skapar tekniska frågor', subtext: 'Detaljfrågor för varje krav i kravmallen...' }] : []),
+      { phase: 'job', afterMs: 42000, label: 'Sammanställer förberedelsen', subtext: 'Styrkor, vad du ska förbereda och sammanfattning...' },
+      { phase: 'save', afterMs: 0, label: 'Sparar uppdraget', subtext: 'Snart klart...' },
+    ]
+  }
   return [
     { phase: 'job', afterMs: 0, label: 'Läser uppdraget', subtext: 'Tolkar annonsen och kraven...' },
     hasCv
@@ -42,13 +61,24 @@ export function buildJobAnalysisSteps({ hasCv = true } = {}) {
 }
 
 /**
- * Hela "Nytt uppdrag"-flödet: (CV-uppladdning) + uppdragsanalys.
- * @param {{ uploadCv?: boolean, hasCv?: boolean }} [opts]
+ * Hela "Nytt uppdrag"-flödet: (CV-uppladdning) + (kravmall) + uppdragsanalys.
+ * @param {{ uploadCv?: boolean, hasCv?: boolean, hasSpec?: boolean }} [opts]
  */
-export function buildJobCreateSteps({ uploadCv = false, hasCv = false } = {}) {
+export function buildJobCreateSteps({ uploadCv = false, hasCv = false, hasSpec = false } = {}) {
   return [
     ...(uploadCv ? CV_UPLOAD_STEPS : []),
-    ...buildJobAnalysisSteps({ hasCv: uploadCv || hasCv }),
+    ...(hasSpec ? SPEC_STEPS : []),
+    ...buildJobAnalysisSteps({ hasCv: uploadCv || hasCv, hasSpec }),
+  ]
+}
+
+/** Steg för att lägga till/byta kravmall på ett befintligt uppdrag. */
+export function buildAttachSpecSteps({ hasCv = true } = {}) {
+  return [
+    ...SPEC_STEPS,
+    ...(hasCv
+      ? buildJobAnalysisSteps({ hasCv: true, hasSpec: true }).filter((s) => s.label !== 'Skapar intervjufrågor')
+      : [{ phase: 'save', afterMs: 0, label: 'Sparar kravmallen', subtext: 'Snart klart...' }]),
   ]
 }
 

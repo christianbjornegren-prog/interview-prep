@@ -272,6 +272,10 @@ export function buildCvLinkUpdate(cv, analysis, job = {}) {
     questions,
     questionsEn: [],
     jobTitleEn: '',
+    // Tekniska frågor förankras i CV:t – de skapas om (lat) mot det nya.
+    // Kravmallen själv hör till uppdraget och rörs inte.
+    questionsTech: [],
+    questionsTechEn: [],
     competencySnapshot: cvCompetencies(cv).length,
   }
 }
@@ -301,7 +305,11 @@ export async function linkCvToJob({ job, cv, analyze, save, onPhase = () => {} }
   if (!jobText.trim()) throw new Error('Uppdraget saknar annonstext att analysera.')
 
   onPhase('job')
-  const analysis = await analyze(jobText, job.companyInfo ?? '', cvCompetencies(cv))
+  // Har uppdraget en kravmall utgår kravanalysen från den.
+  const hasSpec = Array.isArray(job.kravspec?.requirements) && job.kravspec.requirements.length > 0
+  const analysis = hasSpec
+    ? await analyze(jobText, job.companyInfo ?? '', cvCompetencies(cv), job.kravspec)
+    : await analyze(jobText, job.companyInfo ?? '', cvCompetencies(cv))
   onPhase('save')
   const update = buildCvLinkUpdate(cv, analysis, job)
   await save(job.docId, update)

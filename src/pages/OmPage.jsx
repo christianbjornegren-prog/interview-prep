@@ -22,6 +22,7 @@ export default function OmPage() {
             ['Feedbacken', `Betyg och kommentarer sparas privat för dig. Din säljare ser dem bara om du själv delar dem. Varje träning raderas automatiskt ${FEEDBACK_RETENTION_DAYS} dagar efter att den gjordes.`],
             ['Driftloggen', 'Tekniska fel, till exempel vilken webbläsare som användes. Aldrig betyg eller vad du sagt.'],
             ['CV och uppdrag', 'Sparas tills du raderar dem under Inställningar.'],
+            ['Kravmall', 'Filen sparas inte. Kraven och svaren i den läses ut av Claude och sparas på uppdraget, utan kontaktuppgifter och pris.'],
           ].map(([name, desc]) => (
             <li key={name} className="text-sm leading-relaxed" style={{ color: 'var(--color-text-primary)' }}>
               <span className="font-medium text-text-primary">{name}</span>

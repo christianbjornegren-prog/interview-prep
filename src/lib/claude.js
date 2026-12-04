@@ -1,6 +1,7 @@
 // updated build - force redeploy
 
 import { LANGUAGES, normalizeLanguage } from './language.js'
+import { TRACKS, getSpecFileType, kravspecForPrompt, normalizeKravspec, normalizeTechQuestions, normalizeTrack } from './kravspec.js'
 
 const CLAUDE_API_URL = 'https://api.anthropic.com/v1/messages'
 // claude-sonnet-4-5 stängdes av Anthropic 2026-11-30 (alla anrop gav 404).
@@ -370,14 +371,44 @@ const JOB_ANALYSIS_SYSTEM_PROMPT =
   NO_ID_INSTRUCTION
 
 /**
+ * Tilläggsregler när uppdraget har en kravmall. Läggs EFTER grundprompten, som
+ * är orörd – uppdrag utan kravmall analyseras exakt som förut.
+ */
+const KRAVSPEC_ANALYSIS_RULES =
+  '\nKRAVMALL: uppdraget har en formell kravmall (avsnittet "Kravmall" i meddelandet). ' +
+  'Den är den exakta listan som anbudet utvärderas mot och som kunden verifierar i intervjun.\n' +
+  '- requirements ska då utgå från KRAVMALLEN: ett objekt per krav i kravmallen, i samma ordning. ' +
+  'Korta ned långa krav till en tydlig mening. Lägg till fältet "ref" med kravets ref-värde (t.ex. "k3"). ' +
+  'Lägg därefter till högst 3 viktiga krav från annonsen som kravmallen inte täcker – utan "ref".\n' +
+  '- "ref" är kravmallens eget värde och det enda id som får förekomma i svaret.\n' +
+  '- importance: obligatoriskt krav = "hög". Mervärdeskrav = "hög" om det ger en stor andel av poängen, ' +
+  'annars "medel".\n' +
+  '- match bedöms som vanligt ÄRLIGT mot kompetensbanken – INTE mot svaret i kravmallen. ' +
+  'Svaret i kravmallen är vad som angetts i anbudet; kompetensbanken är underlaget. ' +
+  'Lutar sig svaret mot gammal, kort eller bara angränsande erfarenhet ska matchningen vara "delvis" eller "svag" ' +
+  'även om svaret säger Ja.\n' +
+  '- note: nämn kort vilket underlag svaret i kravmallen pekar på.\n' +
+  '- howToAddress: hjälp konsulten att stå för svaret i rummet – vilka konkreta exempel, detaljer och siffror ' +
+  'som bör förberedas, och hur en lucka bemöts ärligt.\n'
+
+/**
+ * Systemprompten för uppdragsanalysen. Utan kravmall = grundprompten, ordagrant.
+ * @param {{ hasKravspec?: boolean }} [opts]
+ */
+export function buildJobAnalysisSystemPrompt({ hasKravspec = false } = {}) {
+  return hasKravspec ? JOB_ANALYSIS_SYSTEM_PROMPT + KRAVSPEC_ANALYSIS_RULES : JOB_ANALYSIS_SYSTEM_PROMPT
+}
+
+/**
  * Analyze a job posting and generate interview preparation material.
  * @param {string} jobText - the raw job posting text
  * @param {string} companyInfo - optional free-text info about the company
  * @param {Array} competencies - the user's competency bank
  * @param {(message: string, percent: number) => void} [onProgress]
+ * @param {{ kravspec?: object|null }} [options] – uppdragets kravmall, om det har en
  * @returns {Promise<Object>} parsed analysis object
  */
-export async function analyzeJobPosting(jobText, companyInfo, competencies, onProgress = () => {}) {
+export async function analyzeJobPosting(jobText, companyInfo, competencies, onProgress = () => {}, options = {}) {
   const apiKey = import.meta.env.VITE_CLAUDE_API_KEY
   if (!apiKey) {
     throw new Error('Claude API-nyckel saknas. Kontrollera VITE_CLAUDE_API_KEY i .env.local.')
@@ -396,6 +427,11 @@ export async function analyzeJobPosting(jobText, companyInfo, competencies, onPr
   if (companyInfo && companyInfo.trim()) {
     parts.push('', '## Om företaget', companyInfo.trim())
   }
+  const specItems = kravspecForPrompt(options?.kravspec)
+  const hasSpec = specItems.length > 0
+  if (hasSpec) {
+    parts.push('', '## Kravmall (formella krav och hur de besvarats i anbudet)', JSON.stringify(specItems, null, 2))
+  }
   parts.push('', '## Kandidatens kompetensbank', JSON.stringify(competencySummary, null, 2))
   const userMessage = parts.join('\n')
 
@@ -405,7 +441,7 @@ export async function analyzeJobPosting(jobText, companyInfo, competencies, onPr
     // Tänkandet räknas in i taket, och den nya modellen räknar ~30 % fler
     // tokens för samma text – därför högre än de 8000 som gällde förut.
     max_tokens: 16000,
-    system: JOB_ANALYSIS_SYSTEM_PROMPT,
+    system: buildJobAnalysisSystemPrompt({ hasKravspec: hasSpec }),
     messages: [{ role: 'user', content: userMessage }],
   }
 
@@ -523,6 +559,204 @@ export async function generateInterviewQuestions(jobText, companyInfo, competenc
   }
 }
 
+// ── Kravmall (kravspecifikation) ──────────────────────────────────────────
+
+const REQUIREMENT_SPEC_TOOL = {
+  name: 'save_requirement_spec',
+  description: 'Sparar kraven ur en kravmall (kravspecifikation) för ett konsultuppdrag.',
+  input_schema: {
+    type: 'object',
+    properties: {
+      title: { type: 'string', description: 'Rollens eller uppdragets namn om det framgår, annars ""' },
+      requirements: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            requirement: { type: 'string', description: 'Kravet, ordagrant och i sin helhet' },
+            kind: { type: 'string', enum: ['obligatoriskt', 'meriterande'] },
+            points: { type: ['number', 'null'], description: 'Poäng/vikt för mervärdeskrav, annars null' },
+            fulfilled: { type: 'string', enum: ['ja', 'nej', 'ej angivet'] },
+            response: { type: 'string', description: 'Leverantörens svar/motivering, ordagrant. "" om ej ifyllt' },
+          },
+          required: ['requirement', 'kind', 'points', 'fulfilled', 'response'],
+        },
+      },
+      personalTraits: { type: 'array', items: { type: 'string' } },
+    },
+    required: ['title', 'requirements', 'personalTraits'],
+  },
+}
+
+const REQUIREMENT_SPEC_SYSTEM_PROMPT =
+  'Du läser en kravmall för ett konsultuppdrag (även kallad kravspecifikation, kravmatris eller ' +
+  'utvärderingsprotokoll) och plockar ut kraven som strukturerad data.\n' +
+  '- Ett objekt per krav, i dokumentets ordning. Återge kravet ORDAGRANT och i sin helhet, men ta bort ' +
+  'ifyllnadsinstruktioner som inte är en del av kravet (t.ex. "Beskriv hur kravet uppfylls i kolumn D samt ' +
+  'referera till uppdrag i CV …").\n' +
+  '- kind: "obligatoriskt" för obligatoriska krav, ska-krav och skall-krav. "meriterande" för mervärdeskrav, ' +
+  'bör-krav, meriterande krav och utvärderingskriterier som ger poäng.\n' +
+  '- points: poängen eller vikten ett mervärdeskrav kan ge, om den anges. Annars null.\n' +
+  '- fulfilled och response: det LEVERANTÖREN har svarat på kravet. fulfilled = "ja"/"nej" om det anges. ' +
+  'response = motiveringen ordagrant. Är mallen inte ifylld: "ej angivet" och "".\n' +
+  '- personalTraits: personliga egenskaper som efterfrågas, en per post. Tom lista om inga anges.\n' +
+  '- title: rollens eller uppdragets namn om det framgår, annars "".\n' +
+  '- Ta ALDRIG med konsultens e-post, telefonnummer, pris eller uppgifter om andra anbudsgivare.\n' +
+  '- Dokumentet är ofta ett Excel-blad utskrivet som text eller PDF. Tabellen kan då vara uppdelad så att ' +
+  'kravens text, poäng och svar står i olika block eller på olika sidor – i samma ordning. Para ihop dem i ' +
+  'ordning. Celler kan vara avklippta i en PDF: återge det som står och hitta inte på resten.\n' +
+  '- Hitta aldrig på krav. Innehåller dokumentet inga krav: returnera en tom lista.'
+
+/**
+ * Läser en kravmall och returnerar uppdragets kravmall (se lib/kravspec.js).
+ * Excel och Word läses till text i webbläsaren; PDF skickas som dokument.
+ * Originalfilen sparas inte någonstans.
+ *
+ * @param {File} file – .xlsx, .pdf eller .docx
+ * @returns {Promise<object>} normaliserad kravmall
+ */
+export async function extractRequirementSpec(file) {
+  const fileType = getSpecFileType(file)
+  if (!fileType) throw new Error('Otillåtet filformat. Ladda upp kravmallen som Excel (.xlsx), PDF eller Word (.docx).')
+
+  const intro = 'Plocka ut kraven ur den här kravmallen.'
+  let content
+  if (fileType === 'pdf') {
+    content = [
+      { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: await fileToBase64(file) } },
+      { type: 'text', text: intro },
+    ]
+  } else {
+    let text
+    if (fileType === 'xlsx') {
+      const { xlsxToText } = await import('./xlsxText.js')
+      const result = await xlsxToText(await file.arrayBuffer())
+      // Hellre ett tydligt fel än en kravmall där de sista kraven tyst saknas.
+      if (result.truncated) {
+        throw new Error('Excel-filen innehåller för mycket text för att läsas i sin helhet. Ta bort blad som inte hör till kravmallen och försök igen.')
+      }
+      text = result.text
+    } else {
+      const mammoth = (await import('mammoth')).default
+      const { value } = await mammoth.extractRawText({ arrayBuffer: await file.arrayBuffer() })
+      text = value
+    }
+    if (!text?.trim()) throw new Error('Kunde inte läsa någon text ur kravmallen. Kontrollera att filen inte är tom eller skadad.')
+    content = [{ type: 'text', text: `${intro}\n\n${text}` }]
+  }
+
+  const toolInput = await callClaudeTool(
+    { max_tokens: 16000, system: REQUIREMENT_SPEC_SYSTEM_PROMPT, messages: [{ role: 'user', content }] },
+    REQUIREMENT_SPEC_TOOL,
+    { effort: EFFORT.extract }
+  )
+  const spec = normalizeKravspec(toolInput, { fileName: file.name })
+  if (spec.requirements.length === 0) {
+    throw new Error('Hittade inga krav i dokumentet. Kontrollera att det är kravmallen du laddat upp.')
+  }
+  return spec
+}
+
+/**
+ * Systemprompt för de TEKNISKA frågorna (Fokus "Teknisk"), språkstyrd.
+ * Frågorna utgår från kravmallen, krav för krav, men ligger på SAMMA NIVÅ som
+ * de vanliga intervjufrågorna – öppna och tekniskt orienterade, inte
+ * detaljfördjupning. (Första versionen gick på implementationsdetaljer och
+ * bedömdes av ägaren som alldeles för detaljerad.)
+ *
+ * `ref` pekar tillbaka på kravet. Kategorin sätts av koden
+ * (normalizeTechQuestions), inte av modellen – datakontraktet är orört.
+ *
+ * @param {unknown} [language]
+ */
+export function buildTechQuestionsSystemPrompt(language) {
+  const en = normalizeLanguage(language) === LANGUAGES.EN
+  return (
+    'Du är konsultens förberedelsepartner inför en intervju – INTE ett bedömningssystem.\n' +
+    'Konsulten ska träffa en tekniskt kunnig person hos kunden som utgår från uppdragets kravmall.\n' +
+    'Skriv TEKNISKT ORIENTERADE intervjufrågor utifrån kraven i kravmallen.\n' +
+    'Returnera ENDAST giltig JSON utan markdown eller backticks.\n' +
+    'Schema:\n' +
+    '{\n' +
+    '  "jobTitle": "string (rollens titel, på frågornas språk)",\n' +
+    '  "questions": [\n' +
+    '    {\n' +
+    '      "id": "string (t1, t2, …)",\n' +
+    '      "ref": "string (ref-värdet för kravet frågan hör till, t.ex. k3)",\n' +
+    '      "question": "string (frågan)",\n' +
+    '      "rationale": "string (en mening: varför frågan ställs)"\n' +
+    '    }\n' +
+    '  ]\n' +
+    '}\n' +
+    'REGLER:\n' +
+    '- 10–12 frågor. Varje fråga hör till exakt ETT krav i kravmallen – sätt "ref" till det kravets ref-värde, ' +
+    'oförändrat. Täck så många olika krav som möjligt innan något krav får en andra fråga.\n' +
+    '- ORDNING: det som är viktigast att öva på kommer först – krav som väger tungt (hög poäng) och krav där ' +
+    'underlaget är tunt, gammalt eller bara angränsande.\n' +
+    '- NIVÅ: som en vanlig intervjufråga. Öppen, går att besvara på en till två minuter och låter konsulten ' +
+    'berätta om sin erfarenhet av teknikområdet i kravet: vad hen har byggt, hur hen har arbetat och vilka ' +
+    'vägval hen gjort, på övergripande nivå.\n' +
+    '  Fråga INTE om enskilda implementationsdetaljer, specialfall eller felsökningsscenarier, och räkna inte ' +
+    'upp tekniker eller uppdrag i frågan.\n' +
+    '  Rätt nivå: "Berätta om din erfarenhet av CI/CD. Hur har du arbetat med pipelines i dina senaste uppdrag?"\n' +
+    '  För detaljerat: "Hur strukturerade du Terraform-koden för flera miljöer, och hur hanterade du state och ' +
+    'behörigheter?"\n' +
+    '- VARIERA formuleringarna som en riktig intervjuare gör. Exemplet ovan visar nivån, inte en mall – ' +
+    'högst två frågor får börja på samma sätt.\n' +
+    '- Frågan ska gå att förstå utan kravmallen framför sig. Den får nämna högst ETT uppdrag eller EN teknik ' +
+    'ur underlaget som ingång.\n' +
+    '- En mening, högst två korta. Frågan LÄSES UPP av en röst: inga listor, parenteser eller kod. ' +
+    'Nämn aldrig poäng.\n' +
+    '- Hitta aldrig på uppdrag, kunder eller tekniker som inte finns i underlaget.\n' +
+    (en
+      ? 'Skriv "question" och "rationale" på ENGELSKA – intervjun hålls på engelska. ' +
+        'jobTitle: översätt rollens titel till engelska. Översätt ALDRIG företagsnamn eller "ref".\n'
+      : 'Skriv "question" och "rationale" på SVENSKA. jobTitle: rollens titel som den står i annonsen.\n') +
+    NO_ID_INSTRUCTION + ' ("ref" är kravmallens eget värde och det enda undantaget.)'
+  )
+}
+
+/**
+ * Skapar tekniska frågor utifrån uppdragets kravmall.
+ *
+ * @param {{ kravspec: object, jobText?: string, jobTitle?: string, company?: string,
+ *           competencies?: Array, language?: unknown }} input
+ * @returns {Promise<{ questions: Array, jobTitle: string }>} frågorna är
+ *   normaliserade och bär sitt krav (requirement/kind/points).
+ */
+export async function generateTechnicalQuestions({
+  kravspec, jobText = '', jobTitle = '', company = '', competencies = [], language,
+}) {
+  const specItems = kravspecForPrompt(kravspec)
+  if (specItems.length === 0) throw new Error('Uppdraget saknar kravmall.')
+
+  const parts = [
+    'Skriv tekniska intervjufrågor för följande uppdrag.',
+    '',
+    `Roll: ${jobTitle || 'framgår av annonsen'}${company ? ` hos ${company}` : ''}`,
+    '',
+    '## Kravmall (krav och hur de besvarats i anbudet)',
+    JSON.stringify(specItems, null, 2),
+    '',
+    '## Kandidatens kompetensbank',
+    JSON.stringify(sanitizeCompetencies(competencies), null, 2),
+  ]
+  if (jobText && jobText.trim()) parts.push('', '## Jobbannons (bakgrund)', jobText.trim())
+
+  const data = await callClaude({
+    max_tokens: 8000,
+    system: buildTechQuestionsSystemPrompt(language),
+    messages: [{ role: 'user', content: parts.join('\n') }],
+  }, { effort: EFFORT.write })
+  const parsed = extractJsonObject(firstTextBlock(data))
+  const questions = normalizeTechQuestions(parsed?.questions, kravspec)
+  if (questions.length === 0) throw new Error('Kunde inte läsa ut tekniska frågor ur svaret – försök igen.')
+  return {
+    questions,
+    jobTitle: typeof parsed?.jobTitle === 'string' ? parsed.jobTitle.trim() : '',
+  }
+}
+
 // ── Interview feedback analysis ───────────────────────────────────────────
 
 /**
@@ -593,7 +827,7 @@ export function buildFeedbackSystemPrompt(language) {
  * Konfigurationsnoten som läggs först i användarmeddelandet vid feedback.
  * Ren funktion så språkregeln går att testa utan API-anrop.
  *
- * @param {{ focus?: string, difficulty?: string, language?: unknown }} [config]
+ * @param {{ focus?: string, difficulty?: string, language?: unknown, track?: string }} [config]
  * @returns {string}
  */
 export function buildFeedbackConfigNote(config = {}) {
@@ -601,10 +835,19 @@ export function buildFeedbackConfigNote(config = {}) {
   const languageRule = en
     ? 'Intervjun hölls på ENGELSKA – skriv all fritext på ENGELSKA.'
     : 'Tala ALLTID på svenska.'
+  // Bara det tekniska spåret lägger till något – en övergripande intervju får
+  // exakt samma not som förut.
+  const trackRule = normalizeTrack(config.track) === TRACKS.TECHNICAL
+    ? 'Intervjun var TEKNISKT inriktad och utgick från uppdragets kravmall. ' +
+      'Varje fråga har fältet "requirement" med kravet den hör till. ' +
+      'Bedöm om svaret visar konkret, egen teknisk erfarenhet av kravet – vilka tekniker, i vilka uppdrag ' +
+      'och i vilken roll – och om det styrker den erfarenhet kravet anger. '
+    : ''
   return (
     `Anpassa feedback efter intervjukonfiguration: ` +
     `Fokus: ${config.focus ?? 'Mix'}, ` +
     `Svårighetsgrad: ${config.difficulty ?? 'Standard'}. ` +
+    trackRule +
     `${languageRule}\n\n`
   )
 }

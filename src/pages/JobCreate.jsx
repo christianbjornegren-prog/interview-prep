@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useLocation } from 'react-router-dom'
 import { db, auth, collection, addDoc, serverTimestamp, Timestamp, doc, updateDoc, arrayUnion } from '../lib/firebase'
-import { analyzeJobPosting, extractCompetencies } from '../lib/claude'
+import { analyzeJobPosting, extractCompetencies, extractRequirementSpec, generateTechnicalQuestions } from '../lib/claude'
+import { validateSpecFile } from '../lib/kravspec'
 import { createPendingCvStore, createUserCvStore } from '../lib/cvStore'
 import { cvDisplayName, describeCvError, findCv, toMillis } from '../lib/cvs'
 import { useCvs } from '../lib/useCvs'
@@ -40,6 +41,24 @@ export default function JobCreate() {
   const [fileError, setFileError] = useState('')
   const fileInputRef = useRef(null)
 
+  // Kravmall (valfri): den formella kravlistan för uppdraget. Med den utgår
+  // kravanalysen från kravmallens krav och tekniska frågor skapas.
+  const [specFile, setSpecFile] = useState(null)
+  const [specError, setSpecError] = useState('')
+  const [specDragOver, setSpecDragOver] = useState(false)
+  const specInputRef = useRef(null)
+
+  function handleSpecPicked(file) {
+    if (!file) return
+    const invalid = validateSpecFile(file)
+    if (invalid) {
+      setSpecError(invalid)
+      return
+    }
+    setSpecError('')
+    setSpecFile(file)
+  }
+
   // Finns exakt ett CV är det nästan alltid det som avses – förvälj det.
   // Med flera CV:n väljer man aktivt.
   useEffect(() => {
@@ -77,7 +96,7 @@ export default function JobCreate() {
 
     const useNewFile = selectedCvId === NEW_CV && cvFile
     const existingCv = useNewFile ? null : findCv(cvs, selectedCvId)
-    setSteps(buildJobCreateSteps({ uploadCv: !!useNewFile, hasCv: !!existingCv }))
+    setSteps(buildJobCreateSteps({ uploadCv: !!useNewFile, hasCv: !!existingCv, hasSpec: !!specFile }))
     setStatus('loading')
     setErrorMsg('')
 
@@ -87,9 +106,14 @@ export default function JobCreate() {
         companyInfo,
         cv: existingCv,
         cvFile: useNewFile ? cvFile : null,
+        specFile,
         extract: (file) => extractCompetencies(file, getCvFileType(file)),
         createCv: (input) => store.create(input),
-        analyze: (text, info, comps) => analyzeJobPosting(text, info, comps),
+        extractSpec: (file) => extractRequirementSpec(file),
+        analyze: (text, info, comps, kravspec) =>
+          analyzeJobPosting(text, info, comps, undefined, { kravspec }),
+        generateTech: async (kravspec, comps) =>
+          (await generateTechnicalQuestions({ kravspec, jobText, competencies: comps })).questions,
         saveJob: async (jobData) => {
           if (pendingEmail) {
             // serverTimestamp() is a sentinel that can't live inside an array, so
@@ -175,7 +199,7 @@ export default function JobCreate() {
         <div className="space-y-3">
           <StepIndicator steps={steps} currentStep={progress.index} />
           <p className="text-xs text-center" style={{ color: 'var(--color-text-secondary)' }}>
-            {steps.length > 6
+            {steps.length > 7
               ? 'CV och uppdrag analyseras i samma svep – det tar oftast 1–2 minuter, ibland längre.'
               : 'Det tar oftast runt en minut, ibland längre.'}{' '}
             Stäng inte fliken.
@@ -198,6 +222,95 @@ export default function JobCreate() {
               className="w-full rounded-lg border p-4 text-sm text-input-text placeholder:text-input-placeholder focus:outline-none focus:border-focus-ring"
               style={{ backgroundColor: 'var(--color-input-background)', borderColor: 'var(--color-input-border)', resize: 'vertical' }}
             />
+          </div>
+
+          <div className="space-y-2">
+            <p
+              className="text-xs font-semibold uppercase tracking-wider"
+              style={{ color: 'var(--color-accent-purple)' }}
+            >
+              Kravmall{' '}
+              <span className="lowercase" style={{ color: 'var(--color-text-secondary)' }}>– valfritt</span>
+            </p>
+            <input
+              ref={specInputRef}
+              type="file"
+              accept=".xlsx,.xlsm,.pdf,.docx"
+              className="hidden"
+              onChange={(e) => { handleSpecPicked(e.target.files?.[0]); e.target.value = '' }}
+            />
+            {specFile ? (
+              <div
+                className="flex items-center justify-between gap-3 rounded-lg border px-4 py-3"
+                style={{ backgroundColor: 'var(--color-action-secondary-background-hover)', borderColor: 'var(--color-action-secondary-border)' }}
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <FileIcon />
+                  <div className="min-w-0">
+                    <p className="text-sm text-text-primary truncate">{specFile.name}</p>
+                    <p className="text-xs" style={{ color: 'var(--color-text-secondary)' }}>
+                      Kraven läses in när du klickar Analysera. Filen sparas inte – bara kraven och svaren.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSpecFile(null)}
+                  className="text-xs shrink-0 transition-colors tap-target max-sm:px-1"
+                  style={{ color: 'var(--color-text-secondary)' }}
+                  onMouseOver={(e) => (e.currentTarget.style.color = 'var(--color-feedback-error)')}
+                  onMouseOut={(e) => (e.currentTarget.style.color = 'var(--color-text-secondary)')}
+                >
+                  Ta bort
+                </button>
+              </div>
+            ) : (
+              // Samma uppställning som CV-raden ovanför: ett fält till vänster
+              // (här en släppyta – klicka eller dra dit filen) och samma
+              // uppladdningsknapp till höger.
+              <div className="flex gap-2 flex-wrap sm:flex-nowrap">
+                <button
+                  type="button"
+                  onClick={() => specInputRef.current?.click()}
+                  onDragOver={(e) => { e.preventDefault(); setSpecDragOver(true) }}
+                  onDragLeave={() => setSpecDragOver(false)}
+                  onDrop={(e) => { e.preventDefault(); setSpecDragOver(false); handleSpecPicked(e.dataTransfer.files?.[0]) }}
+                  className="flex-1 min-w-0 flex items-center gap-3 rounded-lg px-4 py-3 text-left transition-colors max-sm:basis-full"
+                  style={{
+                    backgroundColor: specDragOver ? 'var(--color-action-secondary-background-hover)' : 'var(--color-input-background)',
+                    border: `1px dashed ${specDragOver ? 'var(--color-action-secondary-border)' : 'var(--color-input-border)'}`,
+                  }}
+                >
+                  <FileIcon muted={!specDragOver} />
+                  <span className="min-w-0">
+                    <span className="block text-sm truncate" style={{ color: 'var(--color-input-placeholder)' }}>
+                      {specDragOver ? 'Släpp filen här' : 'Ingen kravmall vald'}
+                    </span>
+                    <span className="block text-xs" style={{ color: 'var(--color-text-secondary)' }}>
+                      Excel, PDF eller Word – gärna ifylld
+                    </span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => specInputRef.current?.click()}
+                  className="inline-flex items-center justify-center gap-2 px-4 py-3 rounded-lg text-sm font-semibold transition-colors shrink-0 max-sm:w-full"
+                  style={{ backgroundColor: 'var(--color-action-secondary-background)', border: '1px solid var(--color-action-secondary-border)', color: 'var(--color-action-secondary-text)' }}
+                  onMouseOver={(e) => (e.currentTarget.style.color = 'var(--color-link-text-hover)')}
+                  onMouseOut={(e) => (e.currentTarget.style.color = 'var(--color-action-secondary-text)')}
+                >
+                  <UploadIcon />
+                  Ladda upp kravmall
+                </button>
+              </div>
+            )}
+            {specError && <p className="text-xs" style={{ color: 'var(--color-feedback-error)' }}>{specError}</p>}
+            {!specFile && (
+              <p className="text-xs" style={{ color: 'var(--color-text-secondary)' }}>
+                Med kravmall utgår förberedelsen från de formella kraven och du kan träna med fokus Teknisk.
+                Den kan också läggas till senare.
+              </p>
+            )}
           </div>
 
           <div className="space-y-2">
@@ -351,9 +464,9 @@ function UploadIcon() {
   )
 }
 
-function FileIcon() {
+function FileIcon({ muted = false }) {
   return (
-    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--color-accent-purple)"
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke={muted ? 'var(--color-text-secondary)' : 'var(--color-accent-purple)'}
       strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="shrink-0" aria-hidden="true">
       <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
       <polyline points="14 2 14 8 20 8" />

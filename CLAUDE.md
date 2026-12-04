@@ -19,7 +19,7 @@ Färger ALDRIG som hex – alltid Boulder-tokens (se Designsystem nedan).
 ## Tech Stack
 - React + Vite, HashRouter, Tailwind CSS
 - Firebase (Firestore + Auth + Storage), Blaze-plan
-- Claude API (kompetensextraktion, jobbanalys, feedback) – modell `claude-sonnet-5-5`,
+- Claude API (kompetensextraktion, jobbanalys, kravmall, feedback) – modell `claude-sonnet-5-5`,
   se "Claude-modell och anrop"
 - OpenAI Whisper (STT) + TTS via Vercel-proxy
 - GitHub Pages via GitHub Actions CI/CD
@@ -47,6 +47,16 @@ users/{uid}/jobs/{jobId}
     quickFacts { kund, roll, miljö, fokus } och sections [{ heading, points[] }]
     (äldre jobb har gapAnalysis {covered,gaps} ELLER {criticalGaps,...} istället för
      requirements; resolveRequirements() mappar dem framåt → vyn kraschar aldrig)
+  → kravspec (object|null) = uppdragets KRAVMALL, se "Kravmall och teknisk intervju":
+    { fileName, title, createdAt, requirements:[{ id:'k1', requirement,
+      kind:'obligatoriskt'|'meriterande', points:number|null,
+      fulfilled:'ja'|'nej'|'ej angivet', response }], personalTraits[] }.
+    Saknat/null = ingen kravmall (alla äldre uppdrag) – allt fungerar som förut.
+    requirements[] kan då bära `ref` ('k3') som pekar på kravmallens rad.
+  → questionsTech[] / questionsTechEn[] = TEKNISKA frågor utifrån kravmallen
+    [{ id, question, category:'kompetens', rationale, ref, requirement, kind, points }].
+    Svenska skapas när kravmallen läggs till; engelska LAT. Nollställs vid CV-byte
+    (skapas om lat) och när kravmallen tas bort.
   → questions[] är ALLTID svenska (skapas av analyzeJobPosting vid uppdragsskapandet).
     questionsEn[] skapas LAT – först när någon väljer engelska – av
     generateInterviewQuestions() och sparas bredvid. De svenska rörs aldrig,
@@ -57,6 +67,8 @@ users/{uid}/jobs/{jobId}/feedback/{feedbackId}
   → cvId + cvLabel = vilket CV sessionen bedömdes mot (snapshot, överlever CV-byte).
   → language ('sv'|'en') = språket intervjun hölls på. Saknat fält behandlas
     överallt som 'sv'. Styr EN-märkningen i Historik och säljarens delade vy.
+  → track ('allmän'|'teknisk') = intervjutyp. Saknat fält = 'allmän'. Styr märkningen
+    "Teknisk" i Historik och säljarens delade vy.
   → expiresAt (timestamp) = raderingsdatum, 30 dagar efter träningen. Firestores TTL-policy
     raderar dokumentet automatiskt. INGEN `transcript` (utskriften av svaren sparas inte).
     Se "Integritet och lagringstid".
@@ -89,13 +101,16 @@ Bakgrund: en konsult frågade om ljudfilerna sparas. Svaret ska vara nej, och de
     TTL raderar normalt inom ett dygn efter utgångsdatumet.
   - firestore.rules TVINGAR det: create kräver expiresAt ≤ nu + 31 d och nekar `transcript`;
     update får bara röra sharedWithSeller/sharedAt (raderingsdatumet kan inte flyttas).
-  - Befintliga sessioner: `scripts/retention-backfill.mjs` (torrkörning, `--apply` ändrar) ger dem
-    raderingsdatum 30 dagar från körningen och tar bort transcript. Kräver Google-inloggning
-    (`gcloud auth application-default login`) – Firebase CLI:ts inloggning räcker inte.
+  - Befintliga sessioner: `scripts/retention-backfill.mjs` (torrkörning, `--apply` ändrar) räknar
+    30 dagar från TRÄNINGEN: äldre raderas, yngre får expiresAt = createdAt + 30 d, transcript tas
+    bort. Kördes mot produktion 2026-11-27: 36 transcript borttagna, 25 sessioner raderade, 14 kvar.
+    Kräver Google-inloggning (`gcloud auth application-default login`, gcloud installerat via brew)
+    – Firebase CLI:ts inloggning räcker inte.
   - Även delad feedback försvinner för säljaren efter 30 dagar. Medvetet val av ägaren.
 - TEXT: konfigurationsskärmen (före start), FeedbackPage (raderingsdatum, sv+en via
   feedbackCopy.retentionNote) och Om-sidan ("Din data"). Håll dem sanna om något ändras.
-- CV och uppdrag har ingen automatisk radering (rensas under Inställningar).
+- CV och uppdrag har ingen automatisk radering (rensas under Inställningar). Kravmallens
+  krav och svar ligger på uppdraget och följer det; originalfilen sparas aldrig.
 
 ## Viktiga beslut
 - CV PER UPPDRAG (ersätter den kumulativa kompetensbanken, 2026-11-06): varje uppladdning blir
@@ -293,7 +308,9 @@ Inte en mobilapp – samma sidor ska gå att använda i telefonen. Desktop (≥1
 
 ## Intervjukonfiguration (standardvärden)
 - Antal frågor: 5 (alternativ: 3, 5, 8)
-- Fokus: Mix (alternativ: Erfarenhet, Kompetens, Situation)
+- Fokus: Mix (alternativ: Erfarenhet, Kompetens, Situation, Teknisk). "Teknisk" = tekniskt
+  inriktade frågor utifrån uppdragets KRAVMALL; kräver att uppdraget har en kravmall, annars är
+  valet synligt men låst med förklaring. Övriga fokus är oförändrade.
 - Svårighetsgrad: Standard (alternativ: Avslappnad, Standard, Hård)
 - Språk: Svenska (alternativ: Svenska, English) – per SESSION, inte per uppdrag
 
@@ -318,6 +335,57 @@ Inte en mobilapp – samma sidor ska gå att använda i telefonen. Desktop (≥1
   ha förskjutits. `npm run test:e2e` är regressionstestet.
 - Nästa modellbyte: bevaka Anthropics avvecklingslista
   (platform.claude.com/docs/en/about-claude/model-deprecations) i god tid.
+
+## Kravmall och teknisk intervju (2026-12-04)
+Bakgrund: annonsen beskriver uppdraget i löptext. KRAVMALLEN är den formella listan anbudet
+utvärderas mot – obligatoriska krav (ja/nej) och mervärdeskrav (poäng) – oftast ifylld av
+säljaren med hur konsulten uppfyller varje krav. Träffar konsulten en tekniker är det den som
+gås igenom, krav för krav ("verifierar kravuppfyllnad"). En chef/team lead ställer i stället
+de övergripande frågor appen redan har.
+- ÄGARENS BESLUT 2026-12-04 (efter första lokala testet):
+  - Ingen egen inställning "Intervjutyp" – tekniskt spår är valet "Teknisk" under FOKUS
+    (`TECH_FOCUS`, `trackForFocus`). På sessionen sparas fortfarande `track`.
+  - Tekniska frågor ska ligga på SAMMA NIVÅ som de vanliga: öppna, 1–2 meningar, tekniskt
+    orienterade. Första versionen (implementationsdetaljer, felsökningsscenarier) var
+    "alldeles för detaljerad". Höj `TECH_QUESTIONS_VERSION` när prompten ändras – sparade
+    frågor av äldre version skapas då om (`currentTechQuestions`).
+  - POÄNG VISAS ALDRIG i gränssnittet. De sparas på kravet och används bara i prompterna för
+    att prioritera. Ingen förklaringstext ("Krav: …") under frågorna i förhandsvisningen.
+- `lib/kravspec.js` (REN, enhetstestad): datakontraktet (KRAV_KINDS, TRACKS – svenska värden,
+  översätts aldrig), `normalizeKravspec` (stabila id:n k1…, säkra standardvärden, bara kända
+  fält), `kravspecForPrompt`, `normalizeTechQuestions` (KODEN sätter category och kopplar frågan
+  till sitt krav – modellen litas inte på), `attachKravspecToJob`, `buildKravspecRemoval`.
+- `lib/xlsxText.js`: läser .xlsx/.xlsm till text i webbläsaren (jszip + egen XML-läsning,
+  ingen formatering). Excel är huvudformatet: en PDF-export KLIPPER långa celler och delar
+  tabellen över sidor (verifierat mot en riktig mall: krav upp till 587 tecken i Excel, 203 i
+  PDF). PDF skickas som dokument till Claude, Word läses med mammoth. `.xls` nekas med
+  instruktion att spara om.
+- claude.js: `extractRequirementSpec(file)` (kravmall → struktur; ifyllnadsinstruktioner
+  rensas bort, ALDRIG e-post/telefon/pris), `generateTechnicalQuestions()` (10–12 frågor, ett
+  krav per fråga, viktigast först, samma nivå som vanliga intervjufrågor, skrivna för att LÄSAS UPP),
+  `buildJobAnalysisSystemPrompt({ hasKravspec })` – utan kravmall är prompten ORDAGRANT den
+  gamla (låst av test). Med kravmall: requirements utgår från kravmallens krav (med `ref`),
+  och match bedöms ÄRLIGT mot CV:t – INTE mot svaret i kravmallen (som alltid säger Ja).
+  `buildFeedbackConfigNote({ track })`: teknisk intervju bedöms på konkret, egen teknisk
+  erfarenhet av kravet; frågorna skickas med sitt `requirement`.
+- ORIGINALFILEN SPARAS ALDRIG. Bara kraven och svaren hamnar på uppdraget.
+- Flöden (kravmallen är alltid valfri):
+  - Nytt uppdrag (`createJobFromPosting({ specFile, extractSpec, generateTech })`): kravmallen
+    tolkas PARALLELLT med CV:t och de tekniska frågorna skapas parallellt med analysen → nästan
+    ingen extra väntan. Oläslig kravmall AVBRYTER (uppdraget sparas inte utan den); misslyckade
+    tekniska frågor gör det inte (skapas lat). Fas 'spec' i stegvisningen.
+  - Befintligt uppdrag: `JobKravspecCard` på uppdragssidan (under CV-raden; konsult OCH säljare,
+    även väntande profiler via store.saveJob) – ladda upp / byt / ta bort. Med kopplat CV görs
+    kravanalysen om och tekniska frågor skapas; de vanliga frågorna rörs INTE. Allt i EN skrivning.
+  - Koppla/byta CV: `linkCvToJob` skickar med kravmallen; tekniska frågor nollställs.
+  - "Uppdatera analys" skickar med kravmallen.
+- UI: Förberedelse märker krav med "Kravmall: Obligatoriskt / Mervärde" och har sektionen
+  "Kravmallen" (utfällbar, neutral) med svaret som angetts för varje krav – konsulten har ofta
+  inte fyllt i mallen själv och ska kunna stå för den. Konfigurationen: Fokus "Teknisk"; frågorna
+  i förhandsvisningen ser ut som de vanliga (etikett "Teknisk"). Historik/delad feedback:
+  märkningen "Teknisk".
+- Uppdrag utan kravmall är oförändrade: samma anrop, samma prompt, samma dokument (kravspecFlow.test.js).
+- Ej gjort (medvetet): tekniskt spår utan kravmall, följdfrågor på svaret, annons som fil.
 
 ## Intervjuspråk (svenska/engelska)
 
@@ -739,7 +807,10 @@ kan tas bort när Realtime är ute.
     + jobCreation.test.js (svep-orkestrering + progressSteps)
     + diagnostics.test.js (enhetstolkning, diagnoser för de verkliga produktionsfelen, tratt,
       felrapport) + recording.test.js (inspelningsformat, mikrofonfel, tyst WAV, proxyns format).
-    + retention.test.js (lagringstid, raderingstext). 511 tester i 20 filer. (vite.config.js sätter dummy VITE_FIREBASE_*-env för test så moduler som
+    + retention.test.js (lagringstid, raderingstext)
+    + kravspec.test.js (kravmallens datakontrakt, lägga till/ta bort) + xlsxText.test.js
+      (Excel-läsning, byggd .xlsx) + kravspecFlow.test.js (nytt uppdrag/CV-byte med och UTAN
+      kravmall, prompter, stegvisning). 576 tester i 23 filer. (vite.config.js sätter dummy VITE_FIREBASE_*-env för test så moduler som
     initierar Firebase-SDK:t vid import laddar utan .env – rör INTE `vite build`.)
   - VIKTIGT: testmiljön har INGEN DOM-rigg (ingen jsdom, inga setupFiles). Alla
     tester måste vara rena Node-tester – inget får bero på React-rendering.
@@ -752,6 +823,10 @@ kan tas bort när Realtime är ute.
     (users/{uid}/cvs: ägare/säljare/admin ja, annan konsult/utloggad nej) + lagringstid
     (feedback utan/för långt expiresAt, med transcript, flyttat datum nekas). 52 tester.
   - Kräver Java/Firestore-emulatorn; körs via `firebase emulators:exec --only firestore`.
+- KRAVMALL, RIKTIGA Claude-anrop (test/integration/kravspec.e2e.test.js, ingen emulator):
+  `npx vitest run test/integration/kravspec.e2e.test.js`. Bygger en .xlsx med påhittad konsult,
+  läser den, kör kravanalysen (AWS-kravet får INTE "stark" trots Ja i mallen) och skapar tekniska
+  frågor på svenska och engelska (högst 40 ord, aldrig poäng). `KRAVMALL_FIL=/sökväg` läser en egen mall och skriver bara antal.
 - END-TO-END (test/integration/cvFlow.e2e.test.js): `npm run test:e2e`. RIKTIGA Claude-anrop
   (nyckel från .env.local, kostar ~6 anrop, tar ~5 min) + Firestore-emulatorn med RIKTIGA regler,
   varje steg som rätt roll. Täcker: nytt uppdrag + nytt CV i ett svep, byte av CV (matchningen
@@ -765,6 +840,8 @@ kan tas bort när Realtime är ute.
   - docs/SMOKE_TEST_CV.md (CV per uppdrag: säljarflöde, överlämning, träningsspärr, äldre data)
   - docs/SMOKE_TEST_GAPANALYSIS.md (gap-analys: äldre jobb / nytt jobb med criticalGaps / utan gaps)
   - docs/SMOKE_TEST_JOBPAGE.md (executive briefing: äldre jobb / nytt jobb efter "Uppdatera analys" / smal vs bred skärm)
+  - docs/SMOKE_TEST_KRAVMALL.md (kravmall: nytt uppdrag, befintligt uppdrag, teknisk intervju,
+    uppdrag utan kravmall)
   - docs/SMOKE_TEST_MOBILE.md (mobil: layout i smalt fönster, ljud i Safari, riktig iPhone efter
     deploy, Driftöversiktens felanalys)
 - Webbläsarkörning av intervjun (2026-11, ej incheckad rigg): headless Chrome mot emulatorer med

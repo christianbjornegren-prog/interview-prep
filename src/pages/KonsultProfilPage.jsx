@@ -10,6 +10,7 @@ import {
   where,
 } from '../lib/firebase'
 import { isEnglish } from '../lib/language'
+import { TRACKS, normalizeTrack } from '../lib/kravspec'
 import { createUserCvStore } from '../lib/cvStore'
 import { resolveJobCv } from '../lib/cvs'
 import { useCvs } from '../lib/useCvs'
@@ -307,6 +308,15 @@ function SharedFeedbackItem({ feedback, onClick }) {
                 title="Intervjun hölls på engelska"
               >
                 EN
+              </span>
+            )}
+            {normalizeTrack(feedback.track) === TRACKS.TECHNICAL && (
+              <span
+                className="text-xs font-medium px-2 py-0.5 rounded-full shrink-0"
+                style={{ backgroundColor: 'var(--color-action-secondary-background-hover)', color: 'var(--color-text-primary)', border: '1px solid var(--color-action-secondary-background-pressed)' }}
+                title="Teknisk intervju utifrån kravmallen"
+              >
+                Teknisk
               </span>
             )}
           </div>

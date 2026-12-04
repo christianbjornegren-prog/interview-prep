@@ -13,6 +13,7 @@ import { auth, db } from '../lib/firebase'
 import { analyzeInterviewFeedback, sanitizeCompetencies } from '../lib/claude'
 import { logSystemEvent } from '../lib/systemEvents'
 import { feedbackExpiryDate } from '../lib/retention'
+import { normalizeTrack } from '../lib/kravspec'
 import { createSessionTrail, isAbortError } from '../lib/diagnostics'
 import { getSharedAudio, isAudioUnlocked, markAudioUnlocked, unlockAudio } from '../lib/audioUnlock'
 import { baseMimeType, micErrorCopyKey, pickRecordingMimeType } from '../lib/recording'
@@ -779,7 +780,12 @@ export default function InterviewSimulatorTTS() {
           (t, i) => t.role === 'candidate' && i > index * 2
         )
         if (candidateEntry) {
-          transcriptForAnalysis.push({ question: q.question, answer: candidateEntry.text })
+          transcriptForAnalysis.push({
+            question: q.question,
+            answer: candidateEntry.text,
+            // Tekniska frågor bär kravet de prövar – feedbacken bedöms mot det.
+            ...(q.requirement ? { requirement: q.requirement } : {}),
+          })
         }
       })
 
@@ -796,6 +802,7 @@ export default function InterviewSimulatorTTS() {
             focus: interviewConfig.focus,
             difficulty: interviewConfig.difficulty,
             language,
+            track: interviewConfig.track,
           }
         )
       } catch (err) {
@@ -828,6 +835,8 @@ export default function InterviewSimulatorTTS() {
             // engelska sessioner. Äldre feedback saknar fältet och behandlas
             // överallt som svensk.
             language,
+            // Intervjutyp ('allmän'|'teknisk' = Fokus "Teknisk"). Saknat fält = allmän.
+            track: normalizeTrack(interviewConfig.track),
             // Utskriften av svaren sparas MEDVETET inte – den gick bara till
             // Claude för att skapa feedbacken. Sessionen raderas automatiskt
             // (Firestore TTL på expiresAt, se lib/retention.js).
