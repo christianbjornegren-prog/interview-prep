@@ -315,13 +315,13 @@ const RULES = [
       status === 401 || status === 403 || /invalid.{0,10}api.?key|incorrect api key|authentication/i.test(message),
     title: 'API-nyckeln godkändes inte',
     cause: 'Nyckeln till den externa tjänsten är fel, utgången eller borttagen.',
-    action: 'Kontrollera nyckeln (OPENAI_API_KEY i Vercel, VITE_CLAUDE_API_KEY i GitHub) och deploya om.',
+    action: 'Kontrollera nycklarna i Vercel (OPENAI_API_KEY, ANTHROPIC_API_KEY) och deploya om. Gäller det en enskild användare: be hen ladda om sidan och logga in igen.',
   },
   {
     key: 'service-quota',
     where: WHERE.SERVICE,
     test: ({ status, message }) =>
-      status === 429 || /quota|rate.?limit|billing|insufficient_quota|credit balance/i.test(message),
+      status === 429 || /quota|rate.?limit|billing|insufficient_quota|credit balance|spend(ing)? limit|usage limit/i.test(message),
     title: 'Tjänsten sa nej: kvot eller saldo',
     cause: 'För många anrop på kort tid, eller så är kontots saldo/kvot slut.',
     action: 'Kontrollera saldo och gränser hos OpenAI respektive Anthropic.',

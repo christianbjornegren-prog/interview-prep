@@ -11,7 +11,7 @@
  * Det enda som byts ut är lib/firebase.js, som pekar på emulatorn med
  * inloggad roll i stället för produktion.
  *
- * Kör: npm run test:e2e   (kräver Java/Firestore-emulatorn + VITE_CLAUDE_API_KEY)
+ * Kör: npm run test:e2e   (kräver Java/Firestore-emulatorn + ANTHROPIC_API_KEY i .env.local)
  */
 import { readFileSync, existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -20,6 +20,8 @@ import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
 import { initializeTestEnvironment } from '@firebase/rules-unit-testing'
 import * as fs from 'firebase/firestore'
 import JSZip from 'jszip'
+import { setClaudeTransport } from '../../src/lib/claude.js'
+import { directTransport, readClaudeTestKey } from './claudeDirect.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const root = resolve(__dirname, '../..')
@@ -35,8 +37,8 @@ function readEnvLocal() {
       .map(([, k, v]) => [k, v.replace(/^['"]|['"]$/g, '')])
   )
 }
-const CLAUDE_KEY = readEnvLocal().VITE_CLAUDE_API_KEY
-vi.stubEnv('VITE_CLAUDE_API_KEY', CLAUDE_KEY ?? '')
+const CLAUDE_KEY = readClaudeTestKey(readEnvLocal())
+if (CLAUDE_KEY) setClaudeTransport(directTransport(CLAUDE_KEY))
 
 // ── lib/firebase.js → emulatorn, som den roll testet just nu agerar som ──
 let currentDb = null

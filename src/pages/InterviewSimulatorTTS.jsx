@@ -11,6 +11,7 @@ import {
 } from 'firebase/firestore'
 import { auth, db } from '../lib/firebase'
 import { analyzeInterviewFeedback, sanitizeCompetencies } from '../lib/claude'
+import { PROXY_URLS, authHeader } from '../lib/proxy'
 import { logSystemEvent } from '../lib/systemEvents'
 import { feedbackExpiryDate } from '../lib/retention'
 import { normalizeTrack } from '../lib/kravspec'
@@ -33,9 +34,9 @@ import {
   screenCopy,
 } from '../lib/interviewScript'
 
-const VERCEL_WHISPER =
-  'https://interview-prep-liard-three.vercel.app/api/whisper'
-const VERCEL_TTS = 'https://interview-prep-liard-three.vercel.app/api/tts'
+// Proxyn kräver inloggning (api/_auth.js) – varje anrop bär authHeader().
+const VERCEL_WHISPER = PROXY_URLS.whisper
+const VERCEL_TTS = PROXY_URLS.tts
 
 /** Tak för ett enskilt transkriberingsanrop (normalt ~3 s). */
 const WHISPER_TIMEOUT_MS = 45000
@@ -458,7 +459,7 @@ export default function InterviewSimulatorTTS() {
     trail.mark(`tts:hämtar ${text.length} tecken`)
     const r = await fetch(VERCEL_TTS, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...(await authHeader()) },
       body: JSON.stringify({ text, voice: interviewerVoice, language }),
       signal: controller.signal,
     })
@@ -682,7 +683,7 @@ export default function InterviewSimulatorTTS() {
           {
             method: 'POST',
             // Formatet följer inspelningen (WebM eller MP4) – proxyn läser det.
-            headers: { 'Content-Type': baseMimeType(audioBlob.type) },
+            headers: { 'Content-Type': baseMimeType(audioBlob.type), ...(await authHeader()) },
             body: audioBlob,
             signal: whisperAbort.signal,
           }

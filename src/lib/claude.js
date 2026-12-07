@@ -3,18 +3,19 @@
 import { LANGUAGES, normalizeLanguage } from './language.js'
 import { TRACKS, getSpecFileType, kravspecForPrompt, normalizeKravspec, normalizeTechQuestions, normalizeTrack } from './kravspec.js'
 
-const CLAUDE_API_URL = 'https://api.anthropic.com/v1/messages'
-// claude-sonnet-4-5 stängdes av Anthropic 2026-11-30 (alla anrop gav 404).
-// Efterträdaren i samma klass är claude-sonnet-5-5. Skillnader som koden
-// hanterar, samlat i callClaude()/callClaudeTool() nedan:
+import { PROXY_URLS, authHeader } from './proxy.js'
+
+// ALLA anrop går via proxyn api/claude.js (sedan 2026-12-07). Nyckeln finns
+// bara i Vercel; modellen (claude-sonnet-5-5) och reservmodellen sätts där,
+// i api/_claude-core.js. Tidigare låg nyckeln i webbläsaren och läckte.
+// Skillnader mot äldre modeller som koden hanterar, samlat i
+// callClaude()/callClaudeTool() nedan:
 //  - modellen tänker alltid innan den svarar, och tänkandet räknas in i
 //    max_tokens → högre tak och uttalad ansträngningsnivå (effort),
 //  - ett verktyg kan inte längre TVINGAS (tool_choice 'tool' ger 400) → vi
 //    ber om anropet, kontrollerar att det kom och försöker en gång till,
 //  - modellen kan avböja en förfrågan (stop_reason 'refusal') → reservmodell
 //    väljs av Anthropic (fallbacks), annars ett begripligt fel.
-const MODEL = 'claude-sonnet-5-5'
-const FALLBACK_BETA = 'server-side-fallback-2026-07-01'
 
 // Ansträngningsnivå per sorts uppgift. Utläsning ur dokument och frågeskrivning
 // är raka uppgifter; kravmatchning och feedback är bedömningar.
@@ -76,32 +77,41 @@ function firstTextBlock(data) {
  * @param {{ effort?: 'low'|'medium'|'high' }} [opts]
  * @returns {Promise<object>} svaret (Messages API)
  */
-async function callClaude(body, { effort = EFFORT.write } = {}) {
-  const apiKey = import.meta.env.VITE_CLAUDE_API_KEY
-  if (!apiKey) {
-    throw new Error('Claude API-nyckel saknas. Kontrollera VITE_CLAUDE_API_KEY i .env.local.')
-  }
-  const response = await fetch(CLAUDE_API_URL, {
+/**
+ * Hur förfrågan når Claude. I appen: via proxyn med användarens inloggning.
+ * End-to-end-testerna byter till ett direktanrop med testnyckel
+ * (setClaudeTransport) – samma förfrågan, samma svar.
+ * @type {null | ((payload: object) => Promise<Response>)}
+ */
+let transport = null
+
+export function setClaudeTransport(fn) {
+  transport = typeof fn === 'function' ? fn : null
+}
+
+async function sendViaProxy(payload) {
+  return fetch(PROXY_URLS.claude, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-api-key': apiKey,
-      'anthropic-version': '2023-06-01',
-      'anthropic-beta': FALLBACK_BETA,
-      'anthropic-dangerous-direct-browser-access': 'true',
-    },
-    body: JSON.stringify({
-      model: MODEL,
-      // Avböjer modellen en förfrågan kör Anthropic om den på en reservmodell
-      // i samma anrop. "default" låter dem välja – inget modellnamn att underhålla.
-      fallbacks: 'default',
-      output_config: { effort },
-      ...body,
-    }),
+    headers: { 'Content-Type': 'application/json', ...(await authHeader()) },
+    body: JSON.stringify(payload),
   })
+}
+
+/** HTTP-fel → begripligt meddelande. Statuskoden behålls för Driftöversikten. */
+export function describeClaudeHttpError(status, errorBody = '') {
+  const body = String(errorBody).slice(0, 500)
+  if (status === 401) return `Claude API-fel (401): inloggningen har gått ut – ladda om sidan. ${body}`
+  if (status === 403) return `Claude API-fel (403): kontot saknar behörighet. ${body}`
+  if (status === 413) return 'Claude API-fel (413): filen är för stor att skicka. Prova en mindre fil (under ca 3 MB).'
+  return `Claude API-fel (${status}): ${body}`
+}
+
+async function callClaude(body, { effort = EFFORT.write } = {}) {
+  const payload = { ...body, output_config: { effort } }
+  const response = await (transport ?? sendViaProxy)(payload)
   if (!response.ok) {
     const errorBody = await response.text()
-    throw new Error(`Claude API-fel (${response.status}): ${errorBody}`)
+    throw new Error(describeClaudeHttpError(response.status, errorBody))
   }
   const data = await response.json()
   // Måste kontrolleras FÖRE innehållet läses – ett avböjt svar saknar innehåll.
@@ -216,10 +226,6 @@ const SYSTEM_PROMPT =
  * @returns {Promise<Array>} array of competency objects
  */
 export async function extractCompetencies(file, fileType, onProgress = () => {}) {
-  const apiKey = import.meta.env.VITE_CLAUDE_API_KEY
-  if (!apiKey) {
-    throw new Error('Claude API-nyckel saknas. Kontrollera VITE_CLAUDE_API_KEY i .env.local.')
-  }
 
   let messageContent
 
@@ -290,8 +296,6 @@ const RECATEGORIZE_SYSTEM_PROMPT =
  * @returns {Promise<Array>} array of { title, category, tags } objects
  */
 export async function recategorizeCompetencies(competencies) {
-  const apiKey = import.meta.env.VITE_CLAUDE_API_KEY
-  if (!apiKey) throw new Error('Claude API-nyckel saknas. Kontrollera VITE_CLAUDE_API_KEY i .env.local.')
 
   const input = competencies.map((c) => ({
     title: c.title || c.namn || '',
@@ -409,10 +413,6 @@ export function buildJobAnalysisSystemPrompt({ hasKravspec = false } = {}) {
  * @returns {Promise<Object>} parsed analysis object
  */
 export async function analyzeJobPosting(jobText, companyInfo, competencies, onProgress = () => {}, options = {}) {
-  const apiKey = import.meta.env.VITE_CLAUDE_API_KEY
-  if (!apiKey) {
-    throw new Error('Claude API-nyckel saknas. Kontrollera VITE_CLAUDE_API_KEY i .env.local.')
-  }
 
   onProgress('Läser jobbannonsen...', 10)
 
@@ -526,10 +526,6 @@ export function buildQuestionsSystemPrompt(language) {
  *   hälsningen så en engelsk röst slipper läsa en svensk titel.
  */
 export async function generateInterviewQuestions(jobText, companyInfo, competencies, language) {
-  const apiKey = import.meta.env.VITE_CLAUDE_API_KEY
-  if (!apiKey) {
-    throw new Error('Claude API-nyckel saknas. Kontrollera VITE_CLAUDE_API_KEY i .env.local.')
-  }
 
   const parts = [
     'Generera intervjufrågor för följande uppdrag:',
@@ -862,10 +858,6 @@ export function buildFeedbackConfigNote(config = {}) {
  * @returns {Promise<Object>} parsed feedback object
  */
 export async function analyzeInterviewFeedback(transcript, jobTitle, company, competencies = [], interviewConfig = {}) {
-  const apiKey = import.meta.env.VITE_CLAUDE_API_KEY
-  if (!apiKey) {
-    throw new Error('Claude API-nyckel saknas. Kontrollera VITE_CLAUDE_API_KEY i .env.local.')
-  }
 
   const configNote = buildFeedbackConfigNote(interviewConfig)
 

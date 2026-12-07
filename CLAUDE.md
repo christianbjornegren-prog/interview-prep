@@ -31,7 +31,9 @@ Färger ALDRIG som hex – alltid Boulder-tokens (se Designsystem nedan).
 - Lokal dev: localhost:5173
 
 ## Arkitektur
-- Vercel används ENBART som proxy för OpenAI-anrop (api/whisper.js, api/tts.js)
+- Vercel är appens proxy för ALLA nyckelbärande anrop: api/claude.js (Claude), api/whisper.js,
+  api/tts.js (OpenAI). Nycklarna (ANTHROPIC_API_KEY, OPENAI_API_KEY) finns BARA i Vercel.
+  Se "Säkerhet: nycklar och proxy".
 - Firebase hanterar all data och auth
 - WebRTC-versionen är övergiven – använd ENBART TTS-versionen (InterviewSimulatorTTS.jsx).
   Routen /intervju/:jobId pekar numera på InterviewSimulatorTTS (gamla WebRTC-komponenten
@@ -139,6 +141,33 @@ Bakgrund: en konsult frågade om ljudfilerna sparas. Svaret ska vara nej, och de
 ## Miljövariabler (.env.local)
 VITE_FIREBASE_PROJECT_ID=interview-prep-81cb6 (INTE .firebaseapp.com)
 VITE_FIREBASE_STORAGE_BUCKET=interview-prep-81cb6.appspot.com
+ANTHROPIC_API_KEY=<TESTnyckel> – används BARA av end-to-end-testerna. Utan VITE_-prefix,
+  så den kan aldrig byggas in i appen. Lägg ALDRIG en nyckel i en VITE_-variabel.
+
+## Säkerhet: nycklar och proxy (2026-12-07)
+Bakgrund: Claude-nyckeln (VITE_CLAUDE_API_KEY) byggdes in i appens JavaScript och kunde läsas
+av vem som helst. Den användes av någon utomstående (Fable 5.2 via en kodagent, 4 och 6 dec,
+~$18) tills organisationens utgiftsgräns ($25) stoppade allt – även appen. Proxyfunktionerna
+svarade dessutom vem som helst (CORS *, ingen inloggning).
+- `api/_auth.js` (understreck = ingen egen funktion i Vercel): `guard()` kräver Firebase-ID-token
+  (`Authorization: Bearer`), kontrollerad mot Googles publika nycklar med `jose` – ingen
+  servernyckel till Firebase behövs. Kontot måste vara boulder.se eller admin-listan (samma
+  regel som AuthGate). CORS bara för https://intervjucoach.boulder.se och localhost.
+  Byts domänen måste `isAllowedOrigin` ändras SAMTIDIGT.
+- `api/_claude-core.js`: `buildAnthropicRequest()` – SERVERN väljer modell (`MODEL`), sätter
+  fallbacks och tak på max_tokens, släpper bara igenom appens fält. Nästa modellbyte görs HÄR.
+- `api/claude.js`: proxyn. Loggar bara status/tid/uid – aldrig innehåll. `vercel.json` ger den
+  maxDuration 300 s (uppdragsanalysen tar upp till ~160 s). Vercels tak för anropets storlek
+  är 4,5 MB → mycket stora PDF:er ger 413 (begripligt fel i appen).
+- Webbläsaren: `src/lib/proxy.js` (`PROXY_URLS`, `authHeader()`). `claude.js` skickar via proxyn;
+  `setClaudeTransport()` låter E2E-testerna anropa Anthropic direkt med testnyckel och SAMMA
+  `buildAnthropicRequest` (test/integration/claudeDirect.js).
+- `api/getRealtimeToken.js` (WebRTC-resten, öppen) är borttagen. VITE_METERED_* och
+  VITE_CLAUDE_API_KEY är borttagna ur deploy.yml.
+- `proxyAuth.test.js` bevisar grinden, fältfiltret och att ingen appfil eller deploy.yml
+  innehåller en Claude-nyckel eller ett direktanrop till Anthropic.
+- Anthropic-kontot: en arbetsyta per app med egen nyckel och egen månadsgräns, så att en app
+  (eller tester) aldrig kan stoppa en annan.
 
 ## Designsystem (Boulder designsystem, ansiktslyft 2026-11)
 Källa: designerns Figma-export, inlagd ORÖRD – ny export = byt filerna:
@@ -324,7 +353,8 @@ Inte en mobilapp – samma sidor ska gå att använda i telefonen. Desktop (≥1
   uppdragsanalys, engelska frågor, feedback). Upptäcktes 2026-12-04 via en säljare; syntes INTE
   i Driftöversikten eftersom Claude-fel utanför intervjun inte loggas där. Efterträdaren i
   samma klass är `claude-sonnet-5-5` (billigare per token, snabbare: uppdragsanalys ~20–30 s).
-- ALLA anrop går genom `callClaude()` (text/JSON) eller `callClaudeTool()` (strukturerad data).
+- ALLA anrop går genom `callClaude()` (text/JSON) eller `callClaudeTool()` (strukturerad data),
+  som skickar via proxyn api/claude.js (modellen sätts i api/_claude-core.js).
   Lägg aldrig till ett eget `fetch` mot Claude – då missas det som samlats där:
   - Modellen tänker ALLTID innan den svarar och tänkandet räknas in i `max_tokens`. Den räknar
     dessutom ~30 % fler tokens för samma text. Därför höga tak (8000–16000) och uttalad
@@ -815,7 +845,7 @@ kan tas bort när Realtime är ute.
     + retention.test.js (lagringstid, raderingstext)
     + kravspec.test.js (kravmallens datakontrakt, lägga till/ta bort) + xlsxText.test.js
       (Excel-läsning, byggd .xlsx) + kravspecFlow.test.js (nytt uppdrag/CV-byte med och UTAN
-      kravmall, prompter, stegvisning). 576 tester i 23 filer. (vite.config.js sätter dummy VITE_FIREBASE_*-env för test så moduler som
+      kravmall, prompter, stegvisning). 601 tester i 24 filer (inkl. proxyAuth.test.js). (vite.config.js sätter dummy VITE_FIREBASE_*-env för test så moduler som
     initierar Firebase-SDK:t vid import laddar utan .env – rör INTE `vite build`.)
   - VIKTIGT: testmiljön har INGEN DOM-rigg (ingen jsdom, inga setupFiles). Alla
     tester måste vara rena Node-tester – inget får bero på React-rendering.

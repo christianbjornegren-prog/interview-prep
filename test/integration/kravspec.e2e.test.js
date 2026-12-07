@@ -6,7 +6,7 @@
  * påhittad konsult, inga riktiga personuppgifter.
  *
  * Kör: npx vitest run test/integration/kravspec.e2e.test.js
- *      (kräver VITE_CLAUDE_API_KEY i .env.local; ingen emulator behövs)
+ *      (kräver ANTHROPIC_API_KEY i .env.local; ingen emulator behövs)
  *
  * Valfritt, bara lokalt: peka ut en egen kravmall för att se att den går att läsa.
  *      KRAVMALL_FIL="/sökväg/kravmall.xlsx" npx vitest run test/integration/kravspec.e2e.test.js
@@ -17,6 +17,8 @@ import { fileURLToPath } from 'node:url'
 import { basename, dirname, resolve } from 'node:path'
 import { describe, it, expect, vi } from 'vitest'
 import JSZip from 'jszip'
+import { setClaudeTransport } from '../../src/lib/claude.js'
+import { directTransport, readClaudeTestKey } from './claudeDirect.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const root = resolve(__dirname, '../..')
@@ -31,8 +33,8 @@ function readEnvLocal() {
       .map(([, k, v]) => [k, v.replace(/^['"]|['"]$/g, '')])
   )
 }
-const CLAUDE_KEY = readEnvLocal().VITE_CLAUDE_API_KEY
-vi.stubEnv('VITE_CLAUDE_API_KEY', CLAUDE_KEY ?? '')
+const CLAUDE_KEY = readClaudeTestKey(readEnvLocal())
+if (CLAUDE_KEY) setClaudeTransport(directTransport(CLAUDE_KEY))
 
 // Node saknar FileReader (webbläsarens sätt att läsa en PDF till base64).
 globalThis.FileReader ??= class {
