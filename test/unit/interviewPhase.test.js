@@ -65,6 +65,27 @@ describe('buttonStateForPhase – PREPARING_NEXT', () => {
   it('no button',      () => expect(s.label).toBe(''))
   it('not enabled',    () => expect(s.enabled).toBe(false))
   it('spinner visible',() => expect(s.showSpinner).toBe(true))
+  it('mellan frågor: "Förbereder nästa fråga"', () => expect(s.subLabel).toBe('Förbereder nästa fråga...'))
+})
+
+// Efter sista svaret finns ingen nästa fråga – bara avslutningen hämtas.
+describe('buttonStateForPhase – PREPARING_NEXT efter sista svaret (closing)', () => {
+  it('svenska: "Avslutar intervjun", aldrig "nästa fråga"', () => {
+    const s = buttonStateForPhase(PHASE_STATES.PREPARING_NEXT, { closing: true })
+    expect(s.subLabel).toBe('Avslutar intervjun...')
+    expect(s.subLabel).not.toMatch(/nästa fråga/i)
+    expect(s.showSpinner).toBe(true)
+    expect(s.label).toBe('')
+  })
+  it('engelska: "Wrapping up the interview"', () => {
+    const s = buttonStateForPhase(PHASE_STATES.PREPARING_NEXT, { closing: true, language: 'en' })
+    expect(s.subLabel).toBe('Wrapping up the interview...')
+  })
+  it('closing påverkar inga andra lägen', () => {
+    for (const phase of Object.values(PHASE_STATES).filter((p) => p !== PHASE_STATES.PREPARING_NEXT)) {
+      expect(buttonStateForPhase(phase, { closing: true })).toEqual(buttonStateForPhase(phase))
+    }
+  })
 })
 
 describe('buttonStateForPhase – FINISHED', () => {

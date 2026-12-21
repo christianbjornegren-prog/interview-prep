@@ -305,8 +305,11 @@ const RULES = [
       /model.{0,40}(not found|does not exist|deprecated|no longer|shut ?down)/i.test(message),
     title: 'Röstmodellen finns inte längre hos OpenAI',
     cause:
-      'OpenAI har stängt modellen som proxyn anropar (tts-1-hd stängs 2027-01-06, whisper-1 2027-02-26).',
-    action: 'Akut: genomför den planerade migreringen till OpenAI Realtime / gpt-transcribe (se CLAUDE.md).',
+      'OpenAI har stängt en modell som proxyn anropar. Rösten går sedan 2026-12 via gpt-realtime-2.1-mini ' +
+      '(api/_tts-core.js); transkriberingen via whisper-1, som stängs 2027-02-26.',
+    action:
+      'Akut: byt modell i api/_tts-core.js (rösten) eller api/whisper.js (transkribering). ' +
+      'Bevaka OpenAIs avvecklingslista (se CLAUDE.md).',
   },
   {
     key: 'service-auth',
@@ -325,6 +328,44 @@ const RULES = [
     title: 'Tjänsten sa nej: kvot eller saldo',
     cause: 'För många anrop på kort tid, eller så är kontots saldo/kvot slut.',
     action: 'Kontrollera saldo och gränser hos OpenAI respektive Anthropic.',
+  },
+  // ── Rösten via OpenAI Realtime (sedan 2026-12, api/_tts-core.js) ──────────
+  {
+    key: 'voice-not-configured',
+    where: WHERE.APP,
+    test: ({ message }) => /Rösttjänsten är inte konfigurerad/i.test(message),
+    title: 'Rösten saknar API-nyckel på servern',
+    cause: 'OPENAI_API_KEY saknas i Vercel, så proxyn kan inte ansluta till rösttjänsten. Ingen intervju kan starta.',
+    action: 'Akut: lägg in OPENAI_API_KEY i Vercel → Settings → Environment Variables och deploya om.',
+  },
+  {
+    key: 'voice-timeout',
+    where: WHERE.SERVICE,
+    test: ({ step, message }) => step === 'tts' && /Rösttjänsten svarade inte i tid/i.test(message),
+    title: 'Rösttjänsten svarade inte i tid',
+    cause: 'OpenAI Realtime skickade inget färdigt ljud inom 40 sekunder (normalt 2–5 s). Tillfälligt överbelastad tjänst.',
+    action: 'Användaren fick "Försök igen". Återkommer det samma dag: kolla status.openai.com.',
+  },
+  {
+    key: 'voice-refused',
+    where: WHERE.SERVICE,
+    test: ({ step, message }) => step === 'tts' && /Rösttjänsten avbröt svaret/i.test(message),
+    title: 'Rösttjänsten avbröt uppläsningen',
+    cause:
+      'OpenAI Realtime avslutade svaret i förtid. Orsaken står inom parentes i felet – t.ex. content_filter ' +
+      '(texten stoppades av OpenAIs filter) eller max_output_tokens (texten var för lång).',
+    action: NEEDS_ANALYSIS,
+  },
+  {
+    key: 'voice-connection',
+    where: WHERE.SERVICE,
+    test: ({ step, message }) =>
+      step === 'tts' &&
+      /Rösttjänsten (stängde anslutningen|svarade med fel|skickade inget ljud)|Kunde inte ansluta till rösttjänsten|Anslutningen till rösttjänsten bröts/i.test(message),
+    title: 'Anslutningen till rösttjänsten misslyckades',
+    cause:
+      'Proxyn (Vercel) fick ingen fungerande uppläsning från OpenAI Realtime. Felets text visar vad tjänsten svarade.',
+    action: 'Oftast övergående – användaren fick "Försök igen". Återkommande: kolla status.openai.com och Vercels loggar för api/tts.',
   },
   {
     key: 'audio-format',
@@ -504,6 +545,13 @@ const CONTEXT_LABELS = [
   ['audioUnlocked', 'Ljud upplåst av tryck'],
   ['language', 'Intervjuspråk'],
   ['voice', 'Röst'],
+  ['ttsEngine', 'Röstmotor'],
+  ['ttsAttempts', 'Röst: antal försök'],
+  ['ttsVerbatim', 'Röst: ordagrann uppläsning'],
+  ['ttsMs', 'Röst: hämtningstid (ms)'],
+  ['ttsCount', 'Röst: antal repliker'],
+  ['ttsAvgMs', 'Röst: snittid per replik (ms)'],
+  ['ttsMaxMs', 'Röst: längsta hämtning (ms)'],
   ['online', 'Online'],
   ['connection', 'Nät'],
   ['visibility', 'Sidan synlig'],
@@ -567,3 +615,64 @@ export function buildErrorReport(event, sessionEvents = []) {
   }
   return lines.join('\n')
 }
+
+// ── 6. Intervjuarens röst ─────────────────────────────────────────────────
+
+/** En sessions rösttider → kontextfält för session_completed. Tomt om inget mätts. */
+export function ttsSummary({ times = [], engine = '' } = {}) {
+  const valid = times.filter((t) => Number.isFinite(t) && t >= 0)
+  if (!valid.length) return {}
+  return {
+    ttsCount: valid.length,
+    ttsAvgMs: Math.round(valid.reduce((a, b) => a + b, 0) / valid.length),
+    ttsMaxMs: Math.max(...valid),
+    ...(engine ? { ttsEngine: engine } : {}),
+  }
+}
+
+/**
+ * Hur mår rösten? Underlag för Driftöversiktens sektion "Intervjuarens röst".
+ * Bygger på det som loggas sedan bytet till OpenAI Realtime (2026-12):
+ *  - session_completed bär ttsAvgMs/ttsMaxMs/ttsCount/ttsEngine,
+ *  - tts_retry (info) loggas när en replik fick göras om för att modellen lagt
+ *    till eller tappat ord; ttsVerbatim 'ok' = omförsöket blev rätt.
+ *
+ * @param {object[]} events  – med createdAtMs (ms)
+ * @param {{ now?: number, days?: number }} [opts]
+ */
+export function summarizeVoice(events = [], { now = Date.now(), days = 30 } = {}) {
+  const since = now - days * 24 * 60 * 60 * 1000
+  const recent = events.filter((e) => typeof e.createdAtMs === 'number' && e.createdAtMs >= since)
+  const timed = recent.filter(
+    (e) => e.type === 'session_completed' && Number.isFinite(e.context?.ttsAvgMs) && e.context.ttsAvgMs > 0
+  )
+  // Snitt per replik över alla repliker (viktat på antal repliker per session).
+  let replies = 0
+  let totalMs = 0
+  let maxMs = 0
+  for (const e of timed) {
+    const n = Number.isFinite(e.context.ttsCount) && e.context.ttsCount > 0 ? e.context.ttsCount : 1
+    replies += n
+    totalMs += e.context.ttsAvgMs * n
+    if (Number.isFinite(e.context.ttsMaxMs)) maxMs = Math.max(maxMs, e.context.ttsMaxMs)
+  }
+  const retries = recent.filter((e) => e.type === 'tts_retry')
+  const errors = recent.filter(
+    (e) => e.severity === 'error' && e.step === 'tts' && !diagnoseEvent(e).benign
+  )
+  const withEngine = [...events]
+    .filter((e) => e.context?.ttsEngine)
+    .sort((a, b) => (b.createdAtMs ?? 0) - (a.createdAtMs ?? 0))
+  return {
+    days,
+    engine: withEngine[0]?.context.ttsEngine ?? null,
+    sessions: timed.length,
+    replies,
+    avgMs: replies > 0 ? Math.round(totalMs / replies) : null,
+    maxMs: maxMs || null,
+    retriedFixed: retries.filter((e) => e.context?.ttsVerbatim === 'ok').length,
+    retriedStillOff: retries.filter((e) => e.context?.ttsVerbatim !== 'ok').length,
+    errors: errors.length,
+  }
+}
+

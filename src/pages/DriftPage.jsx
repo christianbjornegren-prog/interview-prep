@@ -8,6 +8,7 @@ import {
   diagnoseEvent,
   groupByDiagnosis,
   summarizeFunnel,
+  summarizeVoice,
 } from '../lib/diagnostics'
 
 // Teknisk driftöversikt: hälsovy byggd på systemEvents (driftloggen).
@@ -38,6 +39,7 @@ const TYPE_LABEL = {
   session_completed: 'Intervjun slutfördes',
   session_aborted: 'Användaren avbröt',
   audio_blocked: 'Ljudet krävde ett tryck',
+  tts_retry: 'Rösten gjordes om',
   pipeline_error: 'Fel',
   client_error: 'Fel i appen',
 }
@@ -116,6 +118,7 @@ export default function DriftPage() {
     return summarizeEvents(events.filter((e) => !benignIds.has(e.id)))
   }, [events, diagnosed])
   const funnel = useMemo(() => summarizeFunnel(events), [events])
+  const voice = useMemo(() => summarizeVoice(events), [events])
   const causes = useMemo(() => groupByDiagnosis(diagnosed), [diagnosed])
   const audioBlocked = useMemo(
     () => events.filter((e) => e.type === 'audio_blocked').length,
@@ -231,6 +234,43 @@ export default function DriftPage() {
               </div>
             </div>
           )}
+
+          {/* Intervjuarens röst – OpenAI Realtime sedan 2026-12 (api/_tts-core.js) */}
+          <div>
+            <SectionLabel>Intervjuarens röst</SectionLabel>
+            <div
+              className="rounded-xl border p-4 sm:p-5"
+              style={{ backgroundColor: 'var(--color-background-primary)', borderColor: 'var(--color-border-default)' }}
+            >
+              <div className="grid gap-4 grid-cols-2 lg:grid-cols-4">
+                <Stat
+                  label="Snittid per replik"
+                  value={voice.avgMs != null ? `${(voice.avgMs / 1000).toFixed(1)} s` : '—'}
+                  sub={voice.maxMs != null ? `längsta ${(voice.maxMs / 1000).toFixed(1)} s` : undefined}
+                  color={voice.avgMs != null && voice.avgMs > 6000 ? 'var(--color-feedback-warning)' : undefined}
+                />
+                <Stat
+                  label="Röstfel"
+                  value={voice.errors}
+                  color={voice.errors > 0 ? 'var(--color-feedback-error)' : undefined}
+                />
+                <Stat label="Omgjorda repliker" value={voice.retriedFixed} />
+                <Stat
+                  label="Avvek även efter omförsök"
+                  value={voice.retriedStillOff}
+                  color={voice.retriedStillOff > 0 ? 'var(--color-feedback-warning)' : undefined}
+                />
+              </div>
+              <p className="text-xs mt-4" style={{ color: 'var(--color-text-secondary)' }}>
+                Senaste {voice.days} dagarna{voice.engine ? <>, röstmotor <code>{voice.engine}</code></> : ''}
+                {voice.sessions > 0 ? ` · ${voice.replies} repliker i ${voice.sessions} slutförda sessioner` : ' · inga mätta sessioner än'}.
+                {' '}Tiden är från att appen bad om repliken tills ljudet fanns i webbläsaren (förra rösten, tts-1-hd: cirka 3,5 s).
+                "Omgjorda repliker": rösten lade till eller tappade ord och repliken gjordes om innan den spelades – konsulten
+                märkte inget utom en kort extra väntan. "Avvek även efter omförsök" spelades upp ändå; det är det som kan höras.
+                Röstfelen och deras orsak syns under "Vanligaste orsakerna".
+              </p>
+            </div>
+          </div>
 
           {/* Orsaker */}
           {causes.length > 0 && (

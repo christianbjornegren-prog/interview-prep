@@ -362,3 +362,100 @@ describe('buildErrorReport', () => {
     expect(report).toContain('okänd tid')
   })
 })
+
+// ── Rösten via OpenAI Realtime (2026-12) ──────────────────────────────────
+import { ttsSummary, summarizeVoice, diagnoseEvent as diagnoseVoice } from '../../src/lib/diagnostics.js'
+import { sanitizeContext as sanitizeVoiceContext } from '../../src/lib/systemEvents.js'
+
+// Så som klienten loggar ett röstfel: "TTS fel: " + proxyns JSON-svar.
+const ttsError = (message, httpStatus) => ({
+  type: 'pipeline_error', severity: 'error', step: 'tts',
+  message: `TTS fel: ${JSON.stringify({ error: message })}`,
+  context: { httpStatus },
+})
+
+describe('diagnoseEvent – den nya röstproxyns fel', () => {
+  it('saknad nyckel på servern → vårt fel, inte OpenAIs', () => {
+    const d = diagnoseVoice(ttsError('Rösttjänsten är inte konfigurerad.', 500))
+    expect(d.key).toBe('voice-not-configured')
+    expect(d.action).toMatch(/OPENAI_API_KEY/)
+  })
+  it('tidsgräns 504 → egen diagnos (inte "serverfel")', () => {
+    expect(diagnoseVoice(ttsError('Rösttjänsten svarade inte i tid.', 504)).key).toBe('voice-timeout')
+  })
+  it('avbrutet svar → orsaken (t.ex. content_filter) pekas ut', () => {
+    expect(diagnoseVoice(ttsError('Rösttjänsten avbröt svaret (content_filter).', 502)).key).toBe('voice-refused')
+  })
+  it('anslutningsfel i alla varianter → voice-connection', () => {
+    for (const m of [
+      'Rösttjänsten stängde anslutningen (1006).',
+      'Rösttjänsten skickade inget ljud.',
+      'Rösttjänsten svarade med fel: Model overloaded',
+      'Kunde inte ansluta till rösttjänsten: ECONNREFUSED',
+      'Anslutningen till rösttjänsten bröts: okänt fel',
+    ]) expect(diagnoseVoice(ttsError(m, 502)).key, m).toBe('voice-connection')
+  })
+  it('ogiltig nyckel och slut på kvot hamnar fortfarande rätt', () => {
+    expect(diagnoseVoice(ttsError('Rösttjänsten svarade med fel: Incorrect API key provided', 500)).key).toBe('service-auth')
+    expect(diagnoseVoice(ttsError('Rösttjänsten svarade med fel: You exceeded your current quota', 502)).key).toBe('service-quota')
+  })
+  it('stängd Realtime-modell → "modellen finns inte längre", med rätt åtgärd', () => {
+    const d = diagnoseVoice(ttsError('Rösttjänsten svarade med fel: The model gpt-realtime-2.1-mini does not exist', 502))
+    expect(d.key).toBe('voice-model-retired')
+    expect(d.action).toMatch(/_tts-core\.js/)
+  })
+})
+
+describe('ttsSummary – rösttider per session', () => {
+  it('snitt, längsta, antal och motor', () => {
+    expect(ttsSummary({ times: [2000, 3000, 4000], engine: 'gpt-realtime-2.1-mini' })).toEqual({
+      ttsCount: 3, ttsAvgMs: 3000, ttsMaxMs: 4000, ttsEngine: 'gpt-realtime-2.1-mini',
+    })
+  })
+  it('inget mätt → inga fält (äldre proxy, avbruten session)', () => {
+    expect(ttsSummary({ times: [] })).toEqual({})
+    expect(ttsSummary()).toEqual({})
+  })
+  it('fälten överlever vitlistan i driftloggen', () => {
+    const clean = sanitizeVoiceContext({ ...ttsSummary({ times: [1000], engine: 'x' }), ttsAttempts: 2, ttsVerbatim: 'ok', ttsMs: 1500 })
+    expect(clean).toEqual({ ttsCount: 1, ttsAvgMs: 1000, ttsMaxMs: 1000, ttsEngine: 'x', ttsAttempts: 2, ttsVerbatim: 'ok', ttsMs: 1500 })
+  })
+})
+
+describe('summarizeVoice – Driftöversiktens röstsektion', () => {
+  const now = Date.UTC(2026, 11, 21)
+  const DAY = 86400000
+  const ev = (o) => ({ createdAtMs: now - DAY, ...o })
+  const events = [
+    ev({ type: 'session_completed', context: { ttsCount: 4, ttsAvgMs: 3000, ttsMaxMs: 5000, ttsEngine: 'gpt-realtime-2.1-mini' } }),
+    ev({ type: 'session_completed', context: { ttsCount: 2, ttsAvgMs: 6000, ttsMaxMs: 7000 } }),
+    ev({ type: 'session_completed', context: {} }), // äldre session utan mätning
+    ev({ type: 'tts_retry', severity: 'info', step: 'tts', context: { ttsVerbatim: 'ok' } }),
+    ev({ type: 'tts_retry', severity: 'info', step: 'tts', context: { ttsVerbatim: 'ok' } }),
+    ev({ type: 'tts_retry', severity: 'info', step: 'tts', context: { ttsVerbatim: 'avvek' } }),
+    ev({ ...ttsError('Rösttjänsten svarade inte i tid.', 504) }),
+    ev({ type: 'pipeline_error', severity: 'error', step: 'tts', message: 'The user aborted a request.', context: {} }), // ofarligt
+    ev({ type: 'pipeline_error', severity: 'error', step: 'whisper', message: 'Whisper HTTP 500', context: {} }), // annat steg
+    { createdAtMs: now - 40 * DAY, type: 'tts_retry', context: { ttsVerbatim: 'avvek' } }, // för gammal
+  ]
+  const v = summarizeVoice(events, { now })
+  it('snittid viktad per replik: (4×3000 + 2×6000) / 6 = 4000 ms', () => {
+    expect(v.avgMs).toBe(4000)
+    expect(v.maxMs).toBe(7000)
+    expect(v.replies).toBe(6)
+    expect(v.sessions).toBe(2)
+  })
+  it('omförsök: rättade och kvarstående avvikelser räknas var för sig', () => {
+    expect(v.retriedFixed).toBe(2)
+    expect(v.retriedStillOff).toBe(1)
+  })
+  it('röstfel: bara steget tts, inte ofarliga avbrott, inte äldre än 30 dagar', () => {
+    expect(v.errors).toBe(1)
+  })
+  it('visar senast kända röstmotor', () => {
+    expect(v.engine).toBe('gpt-realtime-2.1-mini')
+  })
+  it('tom logg → inga siffror att visa, inget kraschar', () => {
+    expect(summarizeVoice([], { now })).toMatchObject({ avgMs: null, maxMs: null, errors: 0, engine: null, sessions: 0 })
+  })
+})

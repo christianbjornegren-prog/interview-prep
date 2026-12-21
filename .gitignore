@@ -25,3 +25,6 @@ Thumbs.db
 *.log
 npm-debug.log*
 service-account.json
+
+# Rösttest – genererade ljudklipp
+scripts/rosttest/ut/

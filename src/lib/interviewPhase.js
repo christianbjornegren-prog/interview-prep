@@ -31,6 +31,7 @@ const COPY = {
     recordingTimer: (time) => `${time} — tryck när du är klar`,
     processing:     'Analyserar ditt svar...',
     preparing:      'Förbereder nästa fråga...',
+    closing:        'Avslutar intervjun...',
     finished:       'Intervjun är klar – analyserar dina svar...',
   },
   [LANGUAGES.EN]: {
@@ -44,6 +45,7 @@ const COPY = {
     recordingTimer: (time) => `${time} — press when you're done`,
     processing:     'Analysing your answer...',
     preparing:      'Preparing the next question...',
+    closing:        'Wrapping up the interview...',
     finished:       'The interview is complete – analysing your answers...',
   },
 }
@@ -52,7 +54,8 @@ const COPY = {
  * Maps the current interview phase to all button + status copy.
  *
  * @param {string} phase  – one of PHASE_STATES values
- * @param {{ interviewerName?: string, language?: unknown }} [opts]
+ * @param {{ interviewerName?: string, language?: unknown, closing?: boolean }} [opts]
+ *   closing – sista svaret är givet och avslutningen hämtas (ingen "nästa fråga" finns)
  * @returns {{
  *   label:       string,   // text ON the action button; '' = no button
  *   subLabel:    string,   // status text shown beneath the ring
@@ -61,7 +64,7 @@ const COPY = {
  *   showSpinner: boolean,  // true → animated subLabel
  * }}
  */
-export function buttonStateForPhase(phase, { interviewerName, language } = {}) {
+export function buttonStateForPhase(phase, { interviewerName, language, closing = false } = {}) {
   const t = COPY[normalizeLanguage(language)]
   const name = interviewerName || t.fallbackName
 
@@ -95,7 +98,7 @@ export function buttonStateForPhase(phase, { interviewerName, language } = {}) {
       }
     case PHASE_STATES.PREPARING_NEXT:
       return {
-        label: '', subLabel: t.preparing,
+        label: '', subLabel: closing ? t.closing : t.preparing,
         enabled: false, recording: false, showSpinner: true,
       }
     case PHASE_STATES.FINISHED:

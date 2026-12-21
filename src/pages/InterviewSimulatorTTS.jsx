@@ -15,7 +15,7 @@ import { PROXY_URLS, authHeader } from '../lib/proxy'
 import { logSystemEvent } from '../lib/systemEvents'
 import { feedbackExpiryDate } from '../lib/retention'
 import { normalizeTrack } from '../lib/kravspec'
-import { createSessionTrail, isAbortError } from '../lib/diagnostics'
+import { createSessionTrail, isAbortError, ttsSummary } from '../lib/diagnostics'
 import { getSharedAudio, isAudioUnlocked, markAudioUnlocked, unlockAudio } from '../lib/audioUnlock'
 import { baseMimeType, micErrorCopyKey, pickRecordingMimeType } from '../lib/recording'
 import { cvCompetencies, cvDisplayName, trainingReadiness } from '../lib/cvs'
@@ -85,6 +85,8 @@ export default function InterviewSimulatorTTS() {
   const [loadError, setLoadError] = useState('')
 
   const [interviewState, setInterviewState] = useState(STATES.CONNECTING)
+  // true medan avslutningsrepliken hämtas (PREPARING_NEXT efter sista svaret).
+  const [isClosing, setIsClosing] = useState(false)
   const [currentQuestionIndex, setCurrentQuestionIndex] = useState(0)
   const [transcript, setTranscript] = useState([])
   const [errorMsg, setErrorMsg] = useState('')
@@ -116,6 +118,8 @@ export default function InterviewSimulatorTTS() {
   const recordingStartRef = useRef(null)
   const abortedRef = useRef(false)
   const ttsAbortRef = useRef(null)
+  // Rösttider och röstmotor för sessionen – följer med session_completed till driften.
+  const ttsStatsRef = useRef({ times: [], engine: '' })
   const startedRef = useRef(false)
 
   // ── Felsökningsunderlag (lib/diagnostics.js) ──────────────────────────────
@@ -474,9 +478,32 @@ export default function InterviewSimulatorTTS() {
     const audioData = await r.arrayBuffer()
     // Sista kontrollen innan vi skapar något som kan låta.
     if (abortedRef.current || controller.signal.aborted) return
-    trail.mark(`tts:klar ${Date.now() - fetchStarted} ms, ${audioData.byteLength} byte`)
+    const ttsMs = Date.now() - fetchStarted
+    // Driftsignaler från röstproxyn (api/tts.js): motor, försök, ordagrannhet.
+    const ttsEngine = r.headers.get('X-Tts-Engine') || ''
+    const ttsAttempts = Number(r.headers.get('X-Tts-Attempts')) || 1
+    const ttsVerbatim = r.headers.get('X-Tts-Verbatim') || ''
+    ttsStatsRef.current.times.push(ttsMs)
+    if (ttsEngine) ttsStatsRef.current.engine = ttsEngine
+    trail.mark(
+      `tts:klar ${ttsMs} ms, ${audioData.byteLength} byte` +
+        (ttsAttempts > 1 ? `, försök ${ttsAttempts} (${ttsVerbatim})` : '')
+    )
+    if (ttsAttempts > 1) {
+      // Modellen lade till eller tappade ord och repliken gjordes om. Info, inte fel.
+      logSessionInfo(
+        'tts_retry',
+        'tts',
+        ttsVerbatim === 'ok'
+          ? 'Rösten avvek från texten – omgjord, ordagrann'
+          : 'Rösten avvek även efter omförsök – spelades ändå',
+        { ttsEngine, ttsAttempts, ttsVerbatim, ttsMs }
+      )
+    }
 
-    const blob = new Blob([audioData], { type: 'audio/mpeg' })
+    // Ljudtypen följer proxyn (WAV sedan bytet till Realtime 2026-12, tidigare MP3).
+    const audioType = (r.headers.get('Content-Type') || 'audio/mpeg').split(';')[0].trim()
+    const blob = new Blob([audioData], { type: audioType })
     const url = URL.createObjectURL(blob)
     audioUrlRef.current = url
     // Appens DELADE ljudelement – upplåst av klicket på Starta. Ett nytt
@@ -736,6 +763,8 @@ export default function InterviewSimulatorTTS() {
       }
 
       step = 'tts'
+      // Efter sista svaret finns ingen nästa fråga – visa "Avslutar intervjun...".
+      setIsClosing(finishing)
       setPhase(STATES.PREPARING_NEXT)
       await speakText(aiText)
       if (abortedRef.current) return
@@ -854,7 +883,7 @@ export default function InterviewSimulatorTTS() {
 
       // Teknisk driftsignal – inga betyg, bara att en session slutfördes.
       sessionClosedRef.current = true
-      logSessionInfo('session_completed', 'complete', `${activeQuestions.length} frågor`)
+      logSessionInfo('session_completed', 'complete', `${activeQuestions.length} frågor`, ttsSummary(ttsStatsRef.current))
 
       navigate(`/feedback/${jobId}/${feedbackRef.id}`)
     } catch (err) {
@@ -942,7 +971,7 @@ export default function InterviewSimulatorTTS() {
 
   const showProgress = interviewState !== STATES.CONNECTING && totalQuestions > 0
 
-  const btnState = buttonStateForPhase(interviewState, { interviewerName, language })
+  const btnState = buttonStateForPhase(interviewState, { interviewerName, language, closing: isClosing })
 
   // Build button label: append live timer when recording
   // Ingen emoji-prefix: läget bärs redan av knappens färg (grön/röd), av
