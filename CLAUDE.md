@@ -634,6 +634,8 @@ States: CONNECTING → AI_SPEAKING → WAITING_FOR_USER → RECORDING → PROCES
     (onyx/echo/fable) → `cedar`. Det var de rösterna ägaren lyssnade på. Klienten (interviewScript.js)
     är orörd och skickar fortfarande de gamla namnen; intervjuarens NAMN varierar som förut.
   - Tidsgräns 40 s per försök, avbrott från klienten stänger anslutningen till OpenAI.
+  - TAK (samma som tts-1-hd hade): text ≤ 4096 tecken (= appens TTS_MAX_INPUT), förfrågan ≤ 64 kB
+    (annars 413), ljud ≤ 4 MB (under Vercels 4,5 MB) – annars avbryts uppläsningen.
 - `api/tts.js`: samma grind och samma förfrågan `{ text, voice, language }` som förut. Loggar längd,
   tid, försök och ordagrannhet – aldrig texten. `vercel.json`: maxDuration 60.
 - Klienten läser ljudtypen från svarets Content-Type (InterviewSimulatorTTS speakText) – fungerar
@@ -861,7 +863,7 @@ States: CONNECTING → AI_SPEAKING → WAITING_FOR_USER → RECORDING → PROCES
     + kravspec.test.js (kravmallens datakontrakt, lägga till/ta bort) + xlsxText.test.js
       (Excel-läsning, byggd .xlsx) + kravspecFlow.test.js (nytt uppdrag/CV-byte med och UTAN
       kravmall, prompter, stegvisning) + ttsCore.test.js (Realtime-rösten: röster, WAV, ordagrannhetsvakt,
-      omförsök, fel/tidsgräns/avbrott, lokal proxy bara i dev, driftrubriker). 651 tester i 25 filer (inkl. proxyAuth.test.js). (vite.config.js sätter dummy VITE_FIREBASE_*-env för test så moduler som
+      omförsök, fel/tidsgräns/avbrott, lokal proxy bara i dev, driftrubriker, tak för text/ljud). 653 tester i 25 filer (inkl. proxyAuth.test.js). (vite.config.js sätter dummy VITE_FIREBASE_*-env för test så moduler som
     initierar Firebase-SDK:t vid import laddar utan .env – rör INTE `vite build`.)
   - VIKTIGT: testmiljön har INGEN DOM-rigg (ingen jsdom, inga setupFiles). Alla
     tester måste vara rena Node-tester – inget får bero på React-rendering.

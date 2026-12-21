@@ -390,6 +390,7 @@ describe('diagnoseEvent – den nya röstproxyns fel', () => {
     for (const m of [
       'Rösttjänsten stängde anslutningen (1006).',
       'Rösttjänsten skickade inget ljud.',
+      'Rösttjänsten skickade för mycket ljud.',
       'Rösttjänsten svarade med fel: Model overloaded',
       'Kunde inte ansluta till rösttjänsten: ECONNREFUSED',
       'Anslutningen till rösttjänsten bröts: okänt fel',

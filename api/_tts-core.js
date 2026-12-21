@@ -28,6 +28,12 @@ export const SAMPLE_RATE = 24000
 export const ATTEMPT_TIMEOUT_MS = 40000
 /** Totalt antal försök när modellen inte läst ordagrant. */
 export const MAX_ATTEMPTS = 2
+/** Samma tak som tts-1-hd hade (och som appen redan kapar till: TTS_MAX_INPUT). */
+export const MAX_TEXT_CHARS = 4096
+/** Största förfrågan proxyn läser (JSON med text ≤ 4096 tecken ryms gott). */
+export const MAX_BODY_BYTES = 64 * 1024
+/** Tak för ljudet: under Vercels svarsgräns 4,5 MB (≈ 90 s tal). Längre = något är fel. */
+export const MAX_PCM_BYTES = 4 * 1024 * 1024
 
 // ── Röster ───────────────────────────────────────────────────────────────
 // Appen väljer bland sex röstnamn (lib/interviewScript.js) och skickar namnet.
@@ -188,6 +194,7 @@ export function speakOnce({ text, voice, language, apiKey, openSocket = defaultO
     const chunks = []
     let transcript = ''
     let firstAudioMs = null
+    let pcmBytes = 0
     let settled = false
     let ws
 
@@ -227,6 +234,8 @@ export function speakOnce({ text, voice, language, apiKey, openSocket = defaultO
         case 'response.audio.delta':
           if (firstAudioMs == null) firstAudioMs = Date.now() - started
           chunks.push(Buffer.from(ev.delta, 'base64'))
+          pcmBytes += chunks[chunks.length - 1].length
+          if (pcmBytes > MAX_PCM_BYTES) return finish(new TtsError('Rösttjänsten skickade för mycket ljud.'))
           break
         case 'response.output_audio_transcript.delta':
         case 'response.audio_transcript.delta':

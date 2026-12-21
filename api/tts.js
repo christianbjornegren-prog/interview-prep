@@ -1,5 +1,8 @@
 import { guard } from './_auth.js'
-import { synthesize, normalizeTtsLanguage, mapVoice, TtsError, REALTIME_MODEL, verbatimLabel } from './_tts-core.js'
+import {
+  synthesize, normalizeTtsLanguage, mapVoice, TtsError, REALTIME_MODEL, verbatimLabel,
+  MAX_TEXT_CHARS, MAX_BODY_BYTES,
+} from './_tts-core.js'
 
 /**
  * Intervjuarens röst. Tar { text, voice, language } och svarar med en WAV-fil.
@@ -21,13 +24,22 @@ export default async function handler(req, res) {
   let text, voice, language
   try {
     const chunks = []
-    for await (const chunk of req) chunks.push(chunk)
+    let size = 0
+    for await (const chunk of req) {
+      size += chunk.length
+      if (size > MAX_BODY_BYTES) return res.status(413).json({ error: 'Förfrågan är för stor.' })
+      chunks.push(chunk)
+    }
     ;({ text, voice = 'shimmer', language } = JSON.parse(Buffer.concat(chunks).toString()))
   } catch {
     return res.status(400).json({ error: 'Ogiltig förfrågan.' })
   }
   if (typeof text !== 'string' || !text.trim()) {
     return res.status(400).json({ error: 'Text saknas.' })
+  }
+  // Samma tak som tts-1-hd hade – appen kapar redan till 4096 (capForSpeech).
+  if (text.length > MAX_TEXT_CHARS) {
+    return res.status(413).json({ error: `Texten är för lång (högst ${MAX_TEXT_CHARS} tecken).` })
   }
   if (!process.env.OPENAI_API_KEY) {
     console.error('[TTS][ERROR] OPENAI_API_KEY saknas')

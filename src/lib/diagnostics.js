@@ -361,7 +361,7 @@ const RULES = [
     where: WHERE.SERVICE,
     test: ({ step, message }) =>
       step === 'tts' &&
-      /Rösttjänsten (stängde anslutningen|svarade med fel|skickade inget ljud)|Kunde inte ansluta till rösttjänsten|Anslutningen till rösttjänsten bröts/i.test(message),
+      /Rösttjänsten (stängde anslutningen|svarade med fel|skickade (inget|för mycket) ljud)|Kunde inte ansluta till rösttjänsten|Anslutningen till rösttjänsten bröts/i.test(message),
     title: 'Anslutningen till rösttjänsten misslyckades',
     cause:
       'Proxyn (Vercel) fick ingen fungerande uppläsning från OpenAI Realtime. Felets text visar vad tjänsten svarade.',

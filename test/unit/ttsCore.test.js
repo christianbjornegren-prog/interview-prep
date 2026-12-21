@@ -290,3 +290,20 @@ describe('driftsignaler från proxyn', () => {
     expect(headers['Access-Control-Expose-Headers']).toBe('X-Tts-Engine, X-Tts-Attempts, X-Tts-Verbatim')
   })
 })
+
+describe('tak mot missbruk och för stora svar', () => {
+  it('taket för text är detsamma som appens (capForSpeech) och tts-1-hd:s', async () => {
+    const { MAX_TEXT_CHARS, MAX_PCM_BYTES } = await import('../../api/_tts-core.js')
+    const { TTS_MAX_INPUT } = await import('../../src/lib/interviewScript.js')
+    expect(MAX_TEXT_CHARS).toBe(TTS_MAX_INPUT)
+    expect(MAX_PCM_BYTES + 44).toBeLessThan(4.5 * 1024 * 1024) // Vercels svarsgräns
+  })
+  it('för mycket ljud → avbryts med fel i stället för ett svar Vercel inte kan skicka', async () => {
+    const { MAX_PCM_BYTES } = await import('../../api/_tts-core.js')
+    const big = Buffer.alloc(1024 * 1024).toString('base64')
+    const events = Array.from({ length: Math.ceil(MAX_PCM_BYTES / (1024 * 1024)) + 1 }, () => ({ type: 'response.output_audio.delta', delta: big }))
+    const { openSocket, sockets } = fakeRealtime([...events, { type: 'response.done', response: { status: 'completed' } }])
+    await expect(speakOnce({ text: 'x', apiKey: 'k', openSocket })).rejects.toThrow(/för mycket ljud/)
+    expect(sockets[0].closed).toBe(true)
+  })
+})
