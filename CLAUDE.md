@@ -21,7 +21,7 @@ Färger ALDRIG som hex – alltid Boulder-tokens (se Designsystem nedan).
 - Firebase (Firestore + Auth + Storage), Blaze-plan
 - Claude API (kompetensextraktion, jobbanalys, kravmall, feedback) – modell `claude-sonnet-5-5`,
   se "Claude-modell och anrop"
-- OpenAI Whisper (STT) + TTS via Vercel-proxy
+- OpenAI Whisper (STT) + röst via OpenAI Realtime (gpt-realtime-2.1-mini) via Vercel-proxy
 - GitHub Pages via GitHub Actions CI/CD, på egen domän https://intervjucoach.boulder.se
   (sedan 2026-12-04; CNAME i boulder.se:s Azure DNS → christianbjornegren-prog.github.io,
   satt av Boulders IT). Vite `base: '/'`. Gamla github.io/interview-prep/ skickas vidare hit.
@@ -87,7 +87,7 @@ systemEvents/{eventId} → { type, severity: 'info'|'error', step, message, uid,
   → TEKNISK driftlogg (Whisper→Claude→TTS→Firestore). ALDRIG betyg/feedbackinnehåll.
     Oföränderlig: write-only för inloggad (egen uid), läs endast admin.
   → type: pipeline_error | client_error (fel) samt session_started | session_completed |
-    session_aborted | audio_blocked (info). step: whisper | claude | tts | firestore | complete |
+    session_aborted | audio_blocked | tts_retry (info). step: whisper | claude | tts | firestore | complete |
     mic | recorder | start | app | pending_migration.
   → context = FELSÖKNINGSUNDERLAG (sedan 2026-11): enhet/webbläsare, appversion, sessions-id,
     läge i intervjun, HTTP-status, inspelningsformat, förloppet fram till felet (trail).
@@ -613,35 +613,50 @@ States: CONNECTING → AI_SPEAKING → WAITING_FOR_USER → RECORDING → PROCES
 - Bekräftelse kör endInterview() → cleanup → navigate(-1)
 - streamRef används för korrekt cleanup av mikrofon-stream vid unmount och abort
 
-## TTS / Röst
-- Model: tts-1-hd (uppgraderat från tts-1)
-- Röst väljs slumpmässigt vid sessionstart baserat på kön
-  - Kvinnliga röster: shimmer, nova, alloy → namn: Maria, Anna, Sara
-  - Manliga röster: onyx, echo, fable → namn: Erik, Johan, Anders
-- Frontend skickar `{ text, voice, language }` till api/tts.js. `language` ignoreras
-  av nuvarande proxy men behövs av alla ersättare med locale-bundna röster.
-
-### ⏳ AVVECKLING – måste lösas före 2027-01-06
-OpenAI stänger tts-1, tts-1-hd OCH gpt-4o-mini-tts 2027-01-06. Ingen ren
-TTS-efterträdare – bara Realtime (`gpt-realtime-2.1-mini`), en samtalsmodell
-som inte garanterat läser ordagrant. Krav från ägaren: 1:1-swap, ingen ny
-funktionalitet, minimal kod och testning.
-Försök 1 (2026-10-25, återställt samma dag): Google Cloud TTS Chirp 3 HD.
-Tekniskt OK (GOOGLE_TTS_API_KEY finns i Vercel, API-nyckel via `X-Goog-Api-Key`
-fungerar, alla röster finns i sv-SE + en-US), men i livetest:
-- svenska rösten upplevdes märkbart mer robotaktig än OpenAI
-- "24/7" lästes som bråk ("tjugofyra sjundedelar") – behöver textnormalisering
-- Azure valdes bort tidigare: bara 3 svenska röster (2 kv, 1 m), räcker ej för 3+3.
-Ägarens dom efter återställningen: OpenAI-rösten är "STOR skillnad, mycket
-bättre upplevelse" – ribban är dagens OpenAI-röst, inte "fungerar".
-BESLUTAD RIKTNING (ej påbörjad): OpenAI Realtime (`gpt-realtime-2.1-mini`) –
-samma röstfamilj, samma nyckel. Plan: skriv om ENBART api/tts.js (server-side
-WebSocket, text in → PCM16 ut → WAV-header → `audio/wav`; klienten oförändrad),
-instruera modellen att läsa ORDAGRANT och verifiera det. shimmer/alloy/echo finns
-kvar; nova/onyx/fable mappas till närmaste nya röst. Lyssningssida i webbläsaren
-(ägaren är icketekniker – inget terminal-lyssnande) med riktiga repliker inkl.
-"24/7" och "Azure DevOps", sv + en, INNAN produktion. Google-nyckeln i Vercel
-kan tas bort när Realtime är ute.
+## TTS / Röst (OpenAI Realtime sedan 2026-12)
+- Modell: `gpt-realtime-2.1-mini` (OpenAI Realtime, WebSocket) – ersätter tts-1-hd, som OpenAI
+  stänger 2027-01-06 (även tts-1 och gpt-4o-mini-tts). OpenAI har INGEN ren TTS-efterträdare.
+- VALET (2026-12-21): blindtest i webbläsaren (`scripts/rosttest/`, `node scripts/rosttest/generate.mjs`)
+  med appens riktiga repliker, sv + en, inkl. "24/7" och "Azure DevOps". tts-1-hd fick 0 av 4 val,
+  Realtime mini 2, Gemini 3.8 Flash TTS 2. Realtime valdes: lika snabb som i dag (~3,5 s/replik),
+  samma leverantör och nyckel, ingen ny integritetsfråga. (Gemini: 5,2 s, förhandsversion, ny
+  leverantör.) Tidigare underkänt: Google Chirp 3 HD (robotaktig svenska), Azure (för få svenska röster).
+- `api/_tts-core.js` (ren, enhetstestad – ttsCore.test.js; anslutningen injiceras):
+  - `buildRealtimeMessages()`: session.update (bara ljud, PCM16 24 kHz, röst) + response.create där
+    TEXTEN LIGGER I INSTRUKTIONEN – inte som användarmeddelande, som modellen kan frestas att besvara.
+  - ORDAGRANNHETSVAKT: modellen är en samtalsmodell och KAN lägga till ord (blindtestet: "Här kommer
+    frågan som du kan läsa upp rakt." i 1 av 12 klipp). `checkVerbatim()` jämför modellens egen
+    utskrift med texten ord för ord (tolerans max(2, 10 %) – "24/7" utskrivet som ord ska inte ge
+    omförsök). Avvikelse → EN ny körning; avviker båda spelas det klipp som avvek minst (hellre det
+    än ett fel mitt i intervjun).
+  - `pcm16ToWav()`: svaret är `audio/wav` (≈48 kB/s, en lång hälsning ≈1 MB – långt under Vercels 4,5 MB).
+  - Röster: `mapVoice()` – appens kvinnliga namn (shimmer/nova/alloy) → `marin`, manliga
+    (onyx/echo/fable) → `cedar`. Det var de rösterna ägaren lyssnade på. Klienten (interviewScript.js)
+    är orörd och skickar fortfarande de gamla namnen; intervjuarens NAMN varierar som förut.
+  - Tidsgräns 40 s per försök, avbrott från klienten stänger anslutningen till OpenAI.
+- `api/tts.js`: samma grind och samma förfrågan `{ text, voice, language }` som förut. Loggar längd,
+  tid, försök och ordagrannhet – aldrig texten. `vercel.json`: maxDuration 60.
+- Klienten läser ljudtypen från svarets Content-Type (InterviewSimulatorTTS speakText) – fungerar
+  med både gamla MP3-proxyn och nya WAV-proxyn.
+- DEPLOYORDNING (OMVÄND mot vanligt): FRONTEND FÖRST (tål båda proxyversionerna), vänta tills
+  Pages är ute, SEDAN api/ till Vercel. Med proxyn först skulle gamla klienten märka WAV som MP3.
+- Lokalt regressionstest: `npm run dev:rost` – startar api/tts.js på localhost:3939 och appen, där
+  BARA rösten går lokalt (Claude/Whisper via produktionsproxyn). `VITE_DEV_TTS_URL` läses bara i
+  utvecklingsläge (`resolveTtsUrl`) och är bevisat borta ur produktionsbygget. Checklista:
+  docs/SMOKE_TEST_ROST.md.
+- Riktiga anrop: `npx vitest run test/integration/tts.e2e.test.js` (6 repliker sv/en, ordagrant,
+  ljudlängd, tid; OPENAI_API_KEY i .env.local). Verifierat även på Node 22 (Vercels körmiljö).
+- Google-nyckeln (GOOGLE_TTS_API_KEY) i Vercel används inte och kan tas bort.
+- DRIFT (Driftöversikten, sektionen "Intervjuarens röst", `summarizeVoice()` i lib/diagnostics.js):
+  proxyn skickar rubrikerna `X-Tts-Engine`, `X-Tts-Attempts`, `X-Tts-Verbatim` (ok|avvek|okand;
+  exponerade via CORS i _auth.js – aldrig text). Simulatorn loggar `tts_retry` (info) när en replik
+  gjordes om, och `session_completed` bär ttsCount/ttsAvgMs/ttsMaxMs/ttsEngine (`ttsSummary()`).
+  Sektionen visar snittid per replik (varnar > 6 s; tts-1-hd låg på ~3,5 s), röstfel, omgjorda
+  repliker och avvikelser som kvarstod efter omförsök – senaste 30 dagarna. Proxyns fel har egna
+  diagnoser: voice-not-configured (OPENAI_API_KEY saknas), voice-timeout, voice-refused
+  (t.ex. content_filter), voice-connection; voice-model-retired pekar på _tts-core.js.
+- Efter sista svaret visar intervjun "Avslutar intervjun..." (inte "Förbereder nästa fråga...")
+  medan avslutningen hämtas: `buttonStateForPhase(phase, { closing })`, state `isClosing`.
 
 ## IAM & Åtkomstkontroll
 
@@ -845,7 +860,8 @@ kan tas bort när Realtime är ute.
     + retention.test.js (lagringstid, raderingstext)
     + kravspec.test.js (kravmallens datakontrakt, lägga till/ta bort) + xlsxText.test.js
       (Excel-läsning, byggd .xlsx) + kravspecFlow.test.js (nytt uppdrag/CV-byte med och UTAN
-      kravmall, prompter, stegvisning). 601 tester i 24 filer (inkl. proxyAuth.test.js). (vite.config.js sätter dummy VITE_FIREBASE_*-env för test så moduler som
+      kravmall, prompter, stegvisning) + ttsCore.test.js (Realtime-rösten: röster, WAV, ordagrannhetsvakt,
+      omförsök, fel/tidsgräns/avbrott, lokal proxy bara i dev, driftrubriker). 651 tester i 25 filer (inkl. proxyAuth.test.js). (vite.config.js sätter dummy VITE_FIREBASE_*-env för test så moduler som
     initierar Firebase-SDK:t vid import laddar utan .env – rör INTE `vite build`.)
   - VIKTIGT: testmiljön har INGEN DOM-rigg (ingen jsdom, inga setupFiles). Alla
     tester måste vara rena Node-tester – inget får bero på React-rendering.

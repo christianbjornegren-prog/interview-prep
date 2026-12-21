@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "test": "vitest run test/unit",
     "test:rules": "firebase emulators:exec --only firestore --project demo-intervjucoach \"vitest run test/rules\"",
-    "test:e2e": "firebase emulators:exec --only firestore --project demo-intervjucoach \"vitest run test/integration --reporter=verbose\""
+    "test:e2e": "firebase emulators:exec --only firestore --project demo-intervjucoach \"vitest run test/integration --reporter=verbose\"",
+    "dev:rost": "node scripts/dev-rost.mjs"
   },
   "dependencies": {
     "firebase": "^10.12.0",

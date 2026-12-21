@@ -1,64 +1,68 @@
 import { guard } from './_auth.js'
+import { synthesize, normalizeTtsLanguage, mapVoice, TtsError, REALTIME_MODEL, verbatimLabel } from './_tts-core.js'
 
+/**
+ * Intervjuarens röst. Tar { text, voice, language } och svarar med en WAV-fil.
+ *
+ * Sedan 2026-12: OpenAI Realtime (gpt-realtime-2.1-mini) i stället för tts-1-hd,
+ * som stängs 2027-01-06. Logiken ligger i _tts-core.js. Loggar bara längd, tid,
+ * antal försök och ordagrannhet – aldrig texten.
+ */
 export default async function handler(req, res) {
   // Bara inloggade boulder.se-användare från appens egna adresser (_auth.js).
   const user = await guard(req, res)
   if (!user) return
 
   const startTime = Date.now()
-  console.log('[OPENAI][DEBUG] TTS request received')
+  const controller = new AbortController()
+  // Klienten avbryter när intervjun avslutas – stäng då anslutningen till OpenAI.
+  res.on?.('close', () => { if (!res.writableEnded) controller.abort() })
 
+  let text, voice, language
   try {
     const chunks = []
     for await (const chunk of req) chunks.push(chunk)
-    const { text, voice = 'shimmer' } = JSON.parse(
-      Buffer.concat(chunks).toString()
-    )
+    ;({ text, voice = 'shimmer', language } = JSON.parse(Buffer.concat(chunks).toString()))
+  } catch {
+    return res.status(400).json({ error: 'Ogiltig förfrågan.' })
+  }
+  if (typeof text !== 'string' || !text.trim()) {
+    return res.status(400).json({ error: 'Text saknas.' })
+  }
+  if (!process.env.OPENAI_API_KEY) {
+    console.error('[TTS][ERROR] OPENAI_API_KEY saknas')
+    return res.status(500).json({ error: 'Rösttjänsten är inte konfigurerad.' })
+  }
 
-    console.log('[OPENAI][DEBUG] TTS request', {
-      textLength: text?.length || 0,
+  try {
+    const result = await synthesize({
+      text,
       voice,
+      language: normalizeTtsLanguage(language),
+      apiKey: process.env.OPENAI_API_KEY,
+      signal: controller.signal,
     })
-
-    const r = await fetch('https://api.openai.com/v1/audio/speech', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model: 'tts-1-hd',
-        input: text,
-        voice: voice,
-        response_format: 'mp3',
-      }),
+    console.log('[TTS][INFO] ok', {
+      uid: user.uid,
+      textLength: text.length,
+      voice: mapVoice(voice),
+      attempts: result.attempts,
+      verbatim: verbatimLabel(result.verbatim),
+      added: result.verbatim.added,
+      missing: result.verbatim.missing,
+      firstAudioMs: result.firstAudioMs,
+      bytes: result.wav.length,
+      duration: `${Date.now() - startTime}ms`,
     })
-
-    if (!r.ok) {
-      const errorText = await r.text()
-      console.error('[OPENAI][ERROR] TTS request failed', {
-        status: r.status,
-        message: errorText,
-      })
-      return res.status(r.status).json({ error: errorText || 'TTS API error' })
-    }
-
-    const audioBuffer = await r.arrayBuffer()
-    const duration = Date.now() - startTime
-    
-    console.log('[OPENAI][INFO] TTS response OK', {
-      status: r.status,
-      audioSize: audioBuffer.byteLength,
-      duration: `${duration}ms`,
-    })
-    
-    res.setHeader('Content-Type', 'audio/mpeg')
-    res.status(200).send(Buffer.from(audioBuffer))
+    // Driftsignaler till appen (loggas i Driftöversikten) – inga textdata.
+    res.setHeader('X-Tts-Engine', REALTIME_MODEL)
+    res.setHeader('X-Tts-Attempts', String(result.attempts))
+    res.setHeader('X-Tts-Verbatim', verbatimLabel(result.verbatim))
+    res.setHeader('Content-Type', 'audio/wav')
+    res.status(200).send(result.wav)
   } catch (error) {
-    console.error('[OPENAI][ERROR] TTS exception', {
-      message: error.message,
-      stack: error.stack,
-    })
-    res.status(500).json({ error: error.message })
+    const status = error instanceof TtsError ? error.status : 500
+    console.error('[TTS][ERROR]', { uid: user.uid, status, message: error.message, duration: `${Date.now() - startTime}ms` })
+    if (!res.writableEnded && status !== 499) res.status(status).json({ error: error.message })
   }
 }

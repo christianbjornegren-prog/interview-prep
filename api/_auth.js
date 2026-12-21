@@ -48,6 +48,8 @@ export function applyCors(req, res) {
   res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS')
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization')
   res.setHeader('Access-Control-Max-Age', '600')
+  // Driftsignaler från röstproxyn (api/tts.js) som appen loggar – aldrig innehåll.
+  res.setHeader('Access-Control-Expose-Headers', 'X-Tts-Engine, X-Tts-Attempts, X-Tts-Verbatim')
   if (req.method === 'OPTIONS') {
     res.status(isAllowedOrigin(origin) ? 204 : 403).end()
     return true
